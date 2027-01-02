@@ -1,0 +1,9 @@
+import {
+  "graft-contrib/ffi",
+  "graft-contrib/repr",
+  "moonbitlang/core/encoding/utf8",
+}
+
+pkgtype(kind: "library")
+
+supported_targets = "wasm+wasm-gc"

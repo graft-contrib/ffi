@@ -1,0 +1,12 @@
+import {
+  "graft-contrib/ffi",
+  "moonbitlang/core/encoding/utf8",
+}
+
+pkgtype(kind: "library")
+
+supported_targets = "native"
+
+options(
+  "native-stub": [ "stub.c" ],
+)

@@ -1,0 +1,272 @@
+///|
+priv enum NullSentinel {
+  LitVal(@elab.Lit)
+  ExprVal(String, @elab.Span)
+}
+
+///|
+fn default_null_sentinel(ty : @elab.Ty) -> NullSentinel? {
+  if ty_is_uint64(ty) {
+    Some(LitVal(@elab.Lit::uint64(0UL)))
+  } else if ty_is_int64(ty) {
+    Some(LitVal(@elab.Lit::int64(0L)))
+  } else if ty_is_int32(ty) {
+    Some(LitVal(@elab.Lit::int(-1)))
+  } else if ty_is_uint32(ty) { Some(LitVal(@elab.Lit::uint(0U))) } else { None }
+}
+
+///|
+fn handle_schema(name : String) -> @schema.AttrSchema {
+  @schema.AttrSchema::new(
+    name,
+    keys=[
+      @schema.AttrKeySpec::new(
+        "close",
+        Str,
+        required=true,
+        doc="Foreign close function called idempotently on `close()`.",
+      ),
+      @schema.AttrKeySpec::new(
+        "field",
+        FieldRef,
+        doc="Raw handle field name (default `raw`).",
+      ),
+      @schema.AttrKeySpec::new(
+        "is_null",
+        Str,
+        doc="Predicate checking whether the raw handle is null.",
+      ),
+      @schema.AttrKeySpec::new(
+        "null_val",
+        Str,
+        doc="Sentinel literal stored after closing.",
+      ),
+      @schema.AttrKeySpec::new(
+        "pub",
+        Enum(choices=["true", "false"]),
+        doc="Override visibility of generated helpers.",
+      ),
+      @schema.AttrKeySpec::new(
+        "checked",
+        Enum(choices=["true", "false"]),
+        doc="Generate `require_open(self)` raising `ClosedHandle`.",
+      ),
+      @schema.AttrKeySpec::new(
+        "ffi_pkg",
+        Str,
+        doc="Override `@ffi` package qualifier.",
+      ),
+    ],
+  )
+}
+
+///|
+/// Generates `is_closed()`, idempotent `close()`, and `with_<snake_name>`
+/// `defer`-backed cleanup helpers for a handle struct.
+/// Set `checked="true"` to also generate `require_open(self)`.
+#graft.decl_elab("handle")
+pub fn elab_handle(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  guard site is Attr(macro_alias~, target~, args~, span~, ..) else {
+    fail_elab(
+      "#@ffi.handle only applies as an attribute on a struct declaration",
+      @elab.Span::empty(),
+    )
+  }
+  let label = attr_label(macro_alias, "handle")
+  let sname = schema_name(macro_alias, "handle")
+  guard target is Struct(decl) else {
+    fail_elab("\{label} only applies to structs", span)
+  }
+  let name = decl.name
+  let is_pub = decl.vis.is_pub()
+  let fields = decl.fields
+  if !decl.type_params.is_empty() {
+    fail_elab("\{label} does not support generic structs", span)
+  }
+  let parsed = handle_schema(sname).parse(args, target~, fields~) catch {
+    @elab.ElabFail::Failed(diag) =>
+      raise @elab.ElabFail::Failed(
+        @elab.Diag::error(
+          "\{label} on '\{name}': \{diag.message}",
+          span=diag.span,
+        ),
+      )
+    e => raise e
+  }
+  guard parsed.get_str("close") is Some(close_fn) && !close_fn.is_empty() else {
+    let err_span = parsed.value_span("close").unwrap_or(span)
+    fail_elab("\{label} on '\{name}' requires close=\"<fn>\"", err_span)
+  }
+  let raw_field = parsed.get_str("field").unwrap_or("raw")
+  let is_null_opt = parsed.get_str("is_null")
+  let mut raw_ty : @elab.Ty? = None
+  let mut has_closed_flag = false
+  for f in fields {
+    if f.name == raw_field {
+      raw_ty = Some(f.ty)
+    }
+    if f.name == "closed" && ty_is_bool(f.ty) {
+      has_closed_flag = true
+    }
+  }
+  guard raw_ty is Some(rty) else {
+    let err_span = parsed.value_span("field").unwrap_or(span)
+    fail_elab(
+      "\{label} on '\{name}': field '\{raw_field}' not found on struct",
+      err_span,
+    )
+  }
+  let close_span = parsed.value_span("close").unwrap_or(span)
+  let is_null_span = parsed.value_span("is_null").unwrap_or(span)
+  let null_val_span = parsed.value_span("null_val").unwrap_or(span)
+  let null_val_opt : NullSentinel? = match parsed.get_str("null_val") {
+    Some(v) => {
+      let trimmed = v.trim().to_owned()
+      if trimmed.is_empty() {
+        if !has_closed_flag {
+          fail_elab(
+            "\{label} on '\{name}': null_val cannot be empty without a `mut closed : Bool` field",
+            null_val_span,
+          )
+        }
+        None
+      } else {
+        Some(ExprVal(trimmed, null_val_span))
+      }
+    }
+    None => if has_closed_flag { None } else { default_null_sentinel(rty) }
+  }
+  if !has_closed_flag && null_val_opt is None {
+    fail_elab(
+      "\{label} on '\{name}': add a `mut closed : Bool` field or specify a non-empty null_val=\"...\"",
+      span,
+    )
+  }
+
+  let emit_pub = match parsed.get_str("pub") {
+    Some("true") => true
+    Some("false") => false
+    _ => is_pub
+  }
+  let emit_checked = parsed.get_str("checked") == Some("true")
+
+  parsed.record_ide(ctx, target~)
+
+  let ffi_target = resolve_pkg_target(parsed.get_str("ffi_pkg"), "ffi")
+  let snake = to_snake_case(name)
+  let ty_id = raw_id(name)
+  let raw_id_ = raw_id(raw_field)
+  let with_id = raw_id("with_\{snake}")
+  let close_stx = expr_stx(close_fn, close_span)
+  let items : Array[@elab.Quote] = []
+
+  let closed_body = match (has_closed_flag, is_null_opt, null_val_opt) {
+    (true, Some(nf), _) => {
+      let nf_stx = expr_stx(nf, is_null_span)
+      @graft.quote! { self.closed || $nf_stx(self.$raw_id_) }
+    }
+    (true, None, _) => @graft.quote! { self.closed }
+    (false, Some(nf), _) => {
+      let nf_stx = expr_stx(nf, is_null_span)
+      @graft.quote! { $nf_stx(self.$raw_id_) }
+    }
+    (false, None, Some(LitVal(lit))) => @graft.quote! { self.$raw_id_ == $lit }
+    (false, None, Some(ExprVal(raw, sp))) => {
+      let nv_stx = expr_stx(raw, sp)
+      @graft.quote! { self.$raw_id_ == $nv_stx }
+    }
+    (false, None, None) => @graft.quote! { false }
+  }
+  let h_closed = item_head(
+    "Returns `true` if `self` has been closed or holds a null handle.",
+    emit_pub,
+  )
+  items.push(
+    @graft.quote! {
+      $(h_closed)fn $ty_id::is_closed(self : $ty_id) -> Bool {
+        $closed_body
+      }
+    },
+  )
+
+  let close_stmts : Array[@elab.Quote] = []
+  if has_closed_flag {
+    close_stmts.push(@graft.quote! { self.closed = true })
+  }
+  match null_val_opt {
+    Some(LitVal(lit)) =>
+      close_stmts.push(@graft.quote! { self.$raw_id_ = $lit })
+    Some(ExprVal(raw, sp)) => {
+      let nv_stx = expr_stx(raw, sp)
+      close_stmts.push(@graft.quote! { self.$raw_id_ = $nv_stx })
+    }
+    None => ()
+  }
+  let h_close = item_head(
+    "Idempotently closes the underlying foreign handle.",
+    emit_pub,
+  )
+  items.push(
+    @graft.quote! {
+      $(h_close)fn $ty_id::close(self : $ty_id) -> Unit {
+        if self.is_closed() {
+          return
+        }
+        let raw = self.$raw_id_
+        $*(close_stmts, "\n")
+        $close_stx(raw)
+      }
+    },
+  )
+
+  if emit_checked {
+    let ffi_err = pkg_sym(ffi_target, "FfiError")
+    let ffi_closed = pkg_sym(ffi_target, "ClosedHandle")
+    let closed_msg = @elab.Lit::str("\{name} handle is closed")
+    let h_req = item_head(
+      "Returns the raw handle if open, or raises `ClosedHandle`.",
+      emit_pub,
+    )
+    items.push(
+      @graft.quote! {
+        $(h_req)fn $ty_id::require_open(self : $ty_id) -> $rty raise $ffi_err {
+          if self.is_closed() {
+            raise $ffi_closed($closed_msg)
+          }
+          self.$raw_id_
+        }
+      },
+    )
+  }
+
+  let h_with = item_head(
+    "Acquires `\{name}`, executes `body`, and guarantees `close()` on exit or error.",
+    emit_pub,
+  )
+  items.push(
+    @graft.quote! {
+      $(h_with)fn[R] $with_id(
+        open : () -> $ty_id raise?,
+        body : ($ty_id) -> R raise?,
+      ) -> R raise? {
+        let h = open()
+        defer h.close()
+        body(h)
+      }
+    },
+  )
+
+  let detail = "\{sname} \{name} (close=\{close_fn}, field=\{raw_field})"
+  @elab.DeclOut::items(@elab.Quote::items(items), detail~)
+}
+
+///|
+/// Cursor-time IDE hook for `#@ffi.handle(...)` completions, hovers, definitions,
+/// and semantic tokens.
+#graft.ide_elab("handle")
+pub fn ide_handle(ctx : @elab.IdeCtx, site : @elab.IdeSite) -> @elab.IdeOut {
+  handle_schema(schema_name(site.macro_alias, "handle")).ide(ctx, site)
+}

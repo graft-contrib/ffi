@@ -1,0 +1,211 @@
+///|
+const SampleOpenFlags = @ffi.bitflags! {
+  repr = u32;
+  READ = 0x01;
+  WRITE = 0x02;
+  RDWR = READ | WRITE;
+  CREATE = 0x04;
+  TRUNC = 0x08;
+}
+
+///|
+#derive(Eq, Debug)
+#@ffi.c_enum(start=0, End=2)
+priv enum SampleWhence {
+  Set
+  Cur
+  End
+}
+
+///|
+#@ffi.c_struct(size=24, align=8)
+priv struct SampleCStat {
+  kind : Byte
+  fd : Int32
+  stamp : UInt64
+  flags : UInt16
+}
+
+///|
+fn expect_ffi_error(f : () -> Unit raise @ffi.FfiError) -> @ffi.FfiError? {
+  let mut err : @ffi.FfiError? = None
+  f() catch {
+    e => err = Some(e)
+  }
+  err
+}
+
+///|
+test "CString UTF-8 and interior NUL validation" {
+  let ok = @ffi.CString::from_string("hello, 世界 \u{1F600}")
+  assert_eq(ok.to_string(), "hello, 世界 \u{1F600}")
+  assert_eq(ok.to_string_lossy(), "hello, 世界 \u{1F600}")
+  let raw = ok.as_bytes()
+  assert_eq(raw.length(), ok.byte_length() + 1)
+  assert_eq(raw[ok.byte_length()], b'\x00')
+
+  // Empty string still carries trailing NUL
+  let empty = @ffi.CString::from_string("")
+  assert_eq(empty.byte_length(), 0)
+  assert_eq(empty.as_bytes(), b"\x00")
+  assert_eq(empty.to_string(), "")
+
+  // Interior NUL rejected with exact byte offset
+  assert_eq(
+    expect_ffi_error(
+      fn() raise @ffi.FfiError {
+        ignore(@ffi.CString::from_string("ab\u{0}cd"))
+      },
+    ),
+    Some(@ffi.InteriorNul(2)),
+  )
+
+  // Multibyte prefix before interior NUL reports UTF-8 byte offset
+  assert_eq(
+    expect_ffi_error(
+      fn() raise @ffi.FfiError { ignore(@ffi.CString::from_string("世\u{0}a")) },
+    ),
+    Some(@ffi.InteriorNul(3)),
+  )
+
+  // Unpaired UTF-16 surrogate rejected
+  let lone_hi = String::from_array([Int::unsafe_to_char(0xD800)])
+  assert_eq(
+    expect_ffi_error(
+      fn() raise @ffi.FfiError { ignore(@ffi.CString::from_string(lone_hi)) },
+    ),
+    Some(@ffi.InvalidUtf8),
+  )
+
+  // Non-UTF-8 bytes accepted by from_bytes, rejected by to_string, decoded by to_string_lossy
+  let raw_posix = @ffi.CString::from_bytes(b"\xFF\xFE/tmp")
+  assert_eq(raw_posix.byte_length(), 6)
+  assert_eq(raw_posix.as_bytes()[6], b'\x00')
+  assert_eq(
+    expect_ffi_error(
+      fn() raise @ffi.FfiError { ignore(raw_posix.to_string()) },
+    ),
+    Some(@ffi.InvalidUtf8),
+  )
+  assert_true(raw_posix.to_string_lossy().has_suffix("/tmp"))
+
+  // Interior NUL in raw bytes rejected
+  assert_eq(
+    expect_ffi_error(
+      fn() raise @ffi.FfiError {
+        ignore(@ffi.CString::from_bytes(b"ok\x00bad"))
+      },
+    ),
+    Some(@ffi.InteriorNul(2)),
+  )
+}
+
+///|
+test "check_range and check_elem_range prevent Int32 overflow" {
+  @ffi.check_range(0, 0, 0)
+  @ffi.check_range(4, 6, 10)
+  assert_eq(
+    expect_ffi_error(
+      fn() raise @ffi.FfiError {
+        @ffi.check_range(0x7FFF_FFFF, 1, 0x7FFF_FFFF)
+      },
+    ),
+    Some(@ffi.OutOfBounds(offset=0x7FFF_FFFF, len=1, cap=0x7FFF_FFFF)),
+  )
+  assert_eq(
+    expect_ffi_error(fn() raise @ffi.FfiError { @ffi.check_range(-1, 2, 10) }),
+    Some(@ffi.OutOfBounds(offset=-1, len=2, cap=10)),
+  )
+
+  assert_eq(@ffi.check_elem_range(8, 4, 4, 24), 16)
+  assert_eq(@ffi.check_elem_range(0, 0, 8, 0), 0)
+  assert_true(
+    expect_ffi_error(
+      fn() raise @ffi.FfiError {
+        ignore(@ffi.check_elem_range(0, 0x4000_0000, 4, 0x7FFF_FFFF))
+      },
+    ) is Some(@ffi.OutOfBounds(..)),
+  )
+  assert_true(
+    expect_ffi_error(
+      fn() raise @ffi.FfiError { ignore(@ffi.check_elem_range(0, 1, 0, 16)) },
+    ) is Some(@ffi.OutOfBounds(..)),
+  )
+}
+
+///|
+test "with_resource closes on both normal return and error unwind" {
+  let closed = Ref(0)
+  let out = @ffi.with_resource(
+    fn() { 42 },
+    fn(h) { closed.val = closed.val + h },
+    fn(h) { h * 2 },
+  )
+  assert_eq(out, 84)
+  assert_eq(closed.val, 42)
+
+  let closed_err = Ref(false)
+  let err = expect_ffi_error(
+    fn() raise @ffi.FfiError {
+      let _ : Int32 = @ffi.with_resource(
+        fn() -> Int32 raise @ffi.FfiError {
+          if closed_err.val {
+            raise @ffi.OsError(1)
+          }
+          7
+        },
+        fn(_) { closed_err.val = true },
+        fn(_) -> Int32 raise @ffi.FfiError { raise @ffi.OsError(13) },
+      )
+    },
+  )
+  assert_true(closed_err.val)
+  assert_eq(err, Some(@ffi.OsError(13)))
+}
+
+///|
+test "@ffi.bitflags!, #@ffi.c_enum, and #@ffi.c_struct" {
+  let rw = SampleOpenFlags::read().union(SampleOpenFlags::write())
+  assert_eq(rw, SampleOpenFlags::rdwr())
+  assert_eq(rw.raw(), 0x03U)
+  assert_eq(SampleOpenFlags::from_bits_truncate(0xFFU), SampleOpenFlags::all())
+  let flag_map : Map[SampleOpenFlags, String] = Map([(rw, "rw")])
+  assert_eq(flag_map.get(SampleOpenFlags::rdwr()), Some("rw"))
+  assert_true(rw.contains(SampleOpenFlags::read()))
+  assert_true(rw.contains(SampleOpenFlags::write()))
+  assert_eq(rw.contains(SampleOpenFlags::create()), false)
+  assert_true(rw.is_read())
+  assert_true(rw.is_write())
+  assert_eq(rw.is_trunc(), false)
+  assert_eq(rw.difference(SampleOpenFlags::write()), SampleOpenFlags::read())
+  assert_true(SampleOpenFlags::empty().is_empty())
+  assert_eq(SampleOpenFlags::all().raw(), 0x0FU)
+  assert_eq(
+    rw.intersection(SampleOpenFlags::create()),
+    SampleOpenFlags::empty(),
+  )
+  assert_true(rw.intersects(SampleOpenFlags::write()))
+
+  assert_eq(SampleWhence::c_variant_count(), 3)
+  assert_eq(SampleWhence::Set.to_c_int(), 0)
+  assert_eq(SampleWhence::Cur.to_c_int(), 1)
+  assert_eq(SampleWhence::End.to_c_int(), 2)
+  assert_eq(SampleWhence::try_from_c_int(0), Some(SampleWhence::Set))
+  assert_eq(SampleWhence::try_from_c_int(99), None)
+  assert_eq(SampleWhence::from_c_int(0), SampleWhence::Set)
+  assert_eq(SampleWhence::from_c_int(2), SampleWhence::End)
+  assert_true(
+    expect_ffi_error(
+      fn() raise @ffi.FfiError { ignore(SampleWhence::from_c_int(99)) },
+    ) is Some(@ffi.InvalidData(_)),
+  )
+
+  assert_eq(SampleCStat::c_size(), 24)
+  assert_eq(SampleCStat::c_align(), 8)
+  assert_eq(SampleCStat::c_offset_kind(), 0)
+  assert_eq(SampleCStat::c_offset_fd(), 4)
+  assert_eq(SampleCStat::c_offset_stamp(), 8)
+  assert_eq(SampleCStat::c_offset_flags(), 16)
+  let st : SampleCStat = { kind: b'\x01', fd: 7, stamp: 42UL, flags: 3, }
+  assert_eq((st.kind, st.fd, st.stamp, st.flags), (b'\x01', 7, 42UL, 3))
+}

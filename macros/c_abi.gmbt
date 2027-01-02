@@ -1,0 +1,570 @@
+///|
+fn parse_signed_i32(raw : String) -> Int32? {
+  let s = raw.trim().to_owned()
+  if s.is_empty() {
+    return None
+  }
+  let (neg, body) : (Bool, String) = if s.has_prefix("-") {
+    (true, s.clamped_view(start=1, end=s.length()).trim().to_owned())
+  } else {
+    (false, s)
+  }
+  guard parse_uint64_term(@elab.Syntax::from_raw(body, kind=Expr)) is Some(
+    mag
+  ) else {
+    return None
+  }
+  if neg {
+    if mag > 0x8000_0000UL {
+      return None
+    }
+    if mag == 0x8000_0000UL {
+      Some(-2147483648)
+    } else {
+      Some(-mag.to_int())
+    }
+  } else {
+    if mag > 0x7FFF_FFFFUL {
+      return None
+    }
+    Some(mag.to_int())
+  }
+}
+
+///|
+fn unwrap_repr_ty(ty : @elab.Ty) -> @elab.Ty {
+  match ty {
+    Named(tref, [inner]) =>
+      match tref.name {
+        "Le" | "Be" | "Transparent" => unwrap_repr_ty(inner)
+        _ => ty
+      }
+    _ => ty
+  }
+}
+
+///|
+fn c_abi_field_layout(ctx : @elab.DeclCtx, ty : @elab.Ty) -> Result[#(
+  size : Int32,
+  align : Int32,
+), String] {
+  let unwrapped = unwrap_repr_ty(ty)
+  match unwrapped {
+    Prim(Byte) | Prim(Bool) => Ok(#(size = 1, align = 1))
+    Prim(Int16) | Prim(UInt16) => Ok(#(size = 2, align = 2))
+    Prim(Int) | Prim(UInt) | Prim(Char) | Prim(Float) =>
+      Ok(#(size = 4, align = 4))
+    Prim(Int64) | Prim(UInt64) | Prim(Double) => Ok(#(size = 8, align = 8))
+    Prim(String) =>
+      Err(
+        "non-C-ABI field type 'String' (UTF-16 GC string; use CString or fixed byte buffer)",
+      )
+    Prim(Bytes) =>
+      Err(
+        "non-C-ABI field type 'Bytes' (unsized GC buffer; use @repr.Bytes4..64 or ptr+len)",
+      )
+    Option(_) =>
+      Err(
+        "non-C-ABI field type '\{unwrapped.to_source()}' (nullable Option; use explicit sentinel or tag)",
+      )
+    Arrow(..) =>
+      Err(
+        "non-C-ABI field type '\{unwrapped.to_source()}' (closure is not C-ABI safe; use FuncRef)",
+      )
+    Named(tref, args) =>
+      match tref.name {
+        "Byte" | "Bool" if args.is_empty() => Ok(#(size = 1, align = 1))
+        "Int16" | "UInt16" if args.is_empty() => Ok(#(size = 2, align = 2))
+        "Int"
+        | "Int32"
+        | "UInt"
+        | "UInt32"
+        | "Char"
+        | "Float" if args.is_empty() => Ok(#(size = 4, align = 4))
+        "Int64" | "UInt64" | "Double" if args.is_empty() =>
+          Ok(#(size = 8, align = 8))
+        "Bytes4" if args.is_empty() => Ok(#(size = 4, align = 1))
+        "Bytes8" if args.is_empty() => Ok(#(size = 8, align = 1))
+        "Bytes16" if args.is_empty() => Ok(#(size = 16, align = 1))
+        "Bytes32" if args.is_empty() => Ok(#(size = 32, align = 1))
+        "Bytes64" if args.is_empty() => Ok(#(size = 64, align = 1))
+        "String" if args.is_empty() =>
+          Err(
+            "non-C-ABI field type 'String' (UTF-16 GC string; use CString or fixed byte buffer)",
+          )
+        "Bytes" if args.is_empty() =>
+          Err(
+            "non-C-ABI field type 'Bytes' (unsized GC buffer; use @repr.Bytes4..64 or ptr+len)",
+          )
+        "Ref" =>
+          Err(
+            "non-C-ABI field type '\{unwrapped.to_source()}' (GC-managed Ref cell)",
+          )
+        "Array" | "FixedArray" =>
+          Err(
+            "non-C-ABI field type '\{unwrapped.to_source()}' (heap-allocated GC array)",
+          )
+        "Option" =>
+          Err(
+            "non-C-ABI field type '\{unwrapped.to_source()}' (nullable Option; use explicit sentinel or tag)",
+          )
+        _ => c_abi_adt_layout(ctx, unwrapped)
+      }
+    _ => Err("unsupported non-C-ABI field type '\{unwrapped.to_source()}'")
+  }
+}
+
+///|
+fn c_abi_adt_layout(ctx : @elab.DeclCtx, ty : @elab.Ty) -> Result[#(
+  size : Int32,
+  align : Int32,
+), String] {
+  match ctx.query().inspect_adt(ty) {
+    Newtype(inner_ty~, ..) => c_abi_field_layout(ctx, inner_ty)
+    Struct(sv) => {
+      let mut off : Int32 = 0
+      let mut max_align : Int32 = 1
+      for f in sv.fields {
+        match c_abi_field_layout(ctx, f.ty) {
+          Ok(fl) => {
+            off = align_up_i32(off, fl.align) + fl.size
+            if fl.align > max_align {
+              max_align = fl.align
+            }
+          }
+          Err(e) => return Err(e)
+        }
+      }
+      Ok(#(size = align_up_i32(off, max_align), align = max_align))
+    }
+    TupleStruct(tv) => {
+      let mut off : Int32 = 0
+      let mut max_align : Int32 = 1
+      for fty in tv.fields {
+        match c_abi_field_layout(ctx, fty) {
+          Ok(fl) => {
+            off = align_up_i32(off, fl.align) + fl.size
+            if fl.align > max_align {
+              max_align = fl.align
+            }
+          }
+          Err(e) => return Err(e)
+        }
+      }
+      Ok(#(size = align_up_i32(off, max_align), align = max_align))
+    }
+    _ => Err("unsupported non-C-ABI field type '\{ty.to_source()}'")
+  }
+}
+
+///|
+fn align_up_i32(off : Int32, align : Int32) -> Int32 {
+  if align <= 1 {
+    off
+  } else {
+    (off + align - 1) / align * align
+  }
+}
+
+///|
+fn c_enum_schema(name : String) -> @schema.AttrSchema {
+  @schema.AttrSchema::new(
+    name,
+    keys=[
+      @schema.AttrKeySpec::new(
+        "start",
+        Str,
+        doc="Starting discriminant value (default 0; supports hex/shifts).",
+      ),
+      @schema.AttrKeySpec::new(
+        "pub",
+        Enum(choices=["true", "false"]),
+        doc="Override visibility of generated codec methods.",
+      ),
+      @schema.AttrKeySpec::new(
+        "ffi_pkg",
+        Str,
+        doc="Override `@ffi` package qualifier.",
+      ),
+    ],
+    allow_extra=true,
+  )
+}
+
+///|
+fn c_struct_schema(name : String) -> @schema.AttrSchema {
+  @schema.AttrSchema::new(
+    name,
+    keys=[
+      @schema.AttrKeySpec::new(
+        "pub",
+        Enum(choices=["true", "false"]),
+        doc="Override visibility of generated layout constants.",
+      ),
+      @schema.AttrKeySpec::new(
+        "size",
+        SignedInt,
+        doc="Expected total C11 byte size assertion.",
+      ),
+      @schema.AttrKeySpec::new(
+        "align",
+        SignedInt,
+        doc="Expected C11 natural alignment assertion.",
+      ),
+    ],
+  )
+}
+
+///|
+/// Generates `to_c_int`, `try_from_c_int`, `from_c_int`, and `c_variant_count`
+/// for a unit-only enum. Rejects generic or payload-bearing enums (`F006`).
+#graft.decl_elab("c_enum")
+pub fn elab_c_enum(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  guard site is Attr(macro_alias~, target~, args~, span~, ..) else {
+    fail_elab(
+      "#@ffi.c_enum only applies as an attribute on an enum declaration",
+      @elab.Span::empty(),
+    )
+  }
+  let label = attr_label(macro_alias, "c_enum")
+  let sname = schema_name(macro_alias, "c_enum")
+  guard target is Enum(decl) else {
+    fail_elab("\{label} only applies to enums", span)
+  }
+  let name = decl.name
+  let is_pub = decl.vis.is_pub()
+  let variants = decl.variants
+  if !decl.type_params.is_empty() {
+    fail_elab("\{label} does not support generic enums", span)
+  }
+  if variants.is_empty() {
+    fail_elab("\{label} requires at least one unit variant", span)
+  }
+  let parsed = c_enum_schema(sname).parse(args, target~) catch {
+    @elab.ElabFail::Failed(diag) =>
+      raise @elab.ElabFail::Failed(
+        @elab.Diag::error(
+          "\{label} on '\{name}': \{diag.message}",
+          span=diag.span,
+        ),
+      )
+    e => raise e
+  }
+  let variant_names : Map[String, Bool] = Map([])
+  for v in variants {
+    variant_names[v.name] = true
+  }
+  let variant_tags : Map[String, (String, @elab.Span)] = Map([])
+  for extra in parsed.extras() {
+    match extra {
+      Kv(key~, key_span~, val~, val_span~) => {
+        if !variant_names.contains(key) {
+          fail_elab(
+            "\{label} on '\{name}': unknown variant or option '\{key}'",
+            key_span,
+          )
+        }
+        variant_tags[key] = (val, val_span)
+      }
+      Pos(raw~, span=pos_span) =>
+        fail_elab(
+          "\{label} on '\{name}': unexpected positional argument '\{raw}'",
+          pos_span,
+        )
+    }
+  }
+  let start_tag : Int32 = match parsed.get_str("start") {
+    Some(s) =>
+      match parse_signed_i32(s) {
+        Some(v) => v
+        None => {
+          let err_span = parsed.value_span("start").unwrap_or(span)
+          fail_elab("\{label} invalid start discriminant '\{s}'", err_span)
+        }
+      }
+    None => 0
+  }
+  let ffi_target = resolve_pkg_target(parsed.get_str("ffi_pkg"), "ffi")
+  let emit_pub = match parsed.get_str("pub") {
+    Some("true") => true
+    Some("false") => false
+    _ => is_pub
+  }
+
+  let entries : Array[#(vname : String, tag : Int32)] = []
+  let used_tags : Map[Int32, String] = Map([])
+  let mut next_tag : Int32? = Some(start_tag)
+  for v in variants {
+    if !v.fields.is_empty() {
+      fail_elab(
+        "[F006] \{label} on '\{name}': variant '\{v.name}' carries payload fields and cannot cross the C11 int32_t enum ABI",
+        v.span,
+      )
+    }
+    let tag : Int32 = match variant_tags.get(v.name) {
+      Some((raw_tag, vspan)) =>
+        match parse_signed_i32(raw_tag) {
+          Some(t) => t
+          None =>
+            fail_elab(
+              "\{label} on '\{name}': invalid tag '\{raw_tag}' for variant '\{v.name}'",
+              vspan,
+            )
+        }
+      None =>
+        match next_tag {
+          Some(t) => t
+          None =>
+            fail_elab(
+              "\{label} on '\{name}': discriminant overflow past INT32_MAX (2147483647) for variant '\{v.name}'",
+              v.span,
+            )
+        }
+    }
+    if used_tags.get(tag) is Some(prev) {
+      fail_elab(
+        "\{label} on '\{name}': duplicate C discriminant \{tag} shared by '\{prev}' and '\{v.name}'",
+        v.span,
+      )
+    }
+    used_tags[tag] = v.name
+    next_tag = if tag == 2147483647 { None } else { Some(tag + 1) }
+    entries.push(#(vname = v.name, tag~))
+  }
+
+  parsed.record_ide(ctx, target~)
+
+  let ty_id = raw_id(name)
+  let ffi_err = pkg_sym(ffi_target, "FfiError")
+  let ffi_invalid = pkg_sym(ffi_target, "InvalidData")
+  let err_prefix = @elab.Lit::str("unknown \{name} C discriminant: ")
+  let variant_count = variants.length()
+
+  let to_arms : Array[@elab.Quote] = []
+  let try_arms : Array[@elab.Quote] = []
+  let from_arms : Array[@elab.Quote] = []
+  for e in entries {
+    let v_id = raw_id(e.vname)
+    let tag = e.tag
+    to_arms.push(@graft.quote! { $v_id => $tag })
+    try_arms.push(@graft.quote! { $tag => Some($v_id) })
+    from_arms.push(@graft.quote! { $tag => $v_id })
+  }
+
+  let items : Array[@elab.Quote] = []
+
+  let h_to = item_head(
+    "Converts `\{name}` into its stable C11 `int32_t` discriminant.",
+    emit_pub,
+    inline_attr=true,
+  )
+  items.push(
+    @graft.quote! {
+      $(h_to)fn $ty_id::to_c_int(self : $ty_id) -> Int32 {
+        match self {
+          $*(to_arms, "\n")
+        }
+      }
+    },
+  )
+
+  let h_try = item_head(
+    "Converts a C11 `int32_t` discriminant into `Some(\{name})`, or `None` if unknown.",
+    emit_pub,
+    inline_attr=true,
+  )
+  items.push(
+    @graft.quote! {
+      $(h_try)fn $ty_id::try_from_c_int(raw : Int32) -> $ty_id? {
+        match raw {
+          $*(try_arms, "\n")
+          _ => None
+        }
+      }
+    },
+  )
+
+  let h_from = item_head(
+    "Converts a C11 `int32_t` discriminant into `\{name}`, raising `InvalidData` if unknown.",
+    emit_pub,
+  )
+  items.push(
+    @graft.quote! {
+      $(h_from)fn $ty_id::from_c_int(raw : Int32) -> $ty_id raise $ffi_err {
+        match raw {
+          $*(from_arms, "\n")
+          _ => raise $ffi_invalid($err_prefix + raw.to_string())
+        }
+      }
+    },
+  )
+
+  let h_cnt = item_head(
+    "Returns the number of C11 enum variants defined on `\{name}`.",
+    emit_pub,
+    inline_attr=true,
+  )
+  items.push(
+    @graft.quote! {
+      $(h_cnt)fn $ty_id::c_variant_count() -> Int32 {
+        $variant_count
+      }
+    },
+  )
+
+  let detail = "\{sname} \{name} (\{variants.length()} unit variants)"
+  @elab.DeclOut::items(@elab.Quote::items(items), detail~)
+}
+
+///|
+/// Cursor-time IDE hook for `#@ffi.c_enum(...)`.
+#graft.ide_elab("c_enum")
+pub fn ide_c_enum(ctx : @elab.IdeCtx, site : @elab.IdeSite) -> @elab.IdeOut {
+  c_enum_schema(schema_name(site.macro_alias, "c_enum")).ide(ctx, site)
+}
+
+///|
+/// Checks C11 field types and optional `size`/`align` expectations on a struct,
+/// generating `c_size()`, `c_align()`, and `c_offset_<field>()` helpers.
+#graft.decl_elab("c_struct")
+pub fn elab_c_struct(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  guard site is Attr(macro_alias~, target~, args~, span~, ..) else {
+    fail_elab(
+      "#@ffi.c_struct only applies as an attribute on a struct declaration",
+      @elab.Span::empty(),
+    )
+  }
+  let label = attr_label(macro_alias, "c_struct")
+  let sname = schema_name(macro_alias, "c_struct")
+  guard target is Struct(decl) else {
+    fail_elab("\{label} only applies to structs", span)
+  }
+  let name = decl.name
+  let is_pub = decl.vis.is_pub()
+  let fields = decl.fields
+  if !decl.type_params.is_empty() {
+    fail_elab("\{label} does not support generic structs", span)
+  }
+  if fields.is_empty() {
+    fail_elab("\{label} requires at least one C11 field", span)
+  }
+  let parsed = c_struct_schema(sname).parse(args, target~) catch {
+    @elab.ElabFail::Failed(diag) =>
+      raise @elab.ElabFail::Failed(
+        @elab.Diag::error(
+          "\{label} on '\{name}': \{diag.message}",
+          span=diag.span,
+        ),
+      )
+    e => raise e
+  }
+  let emit_pub = match parsed.get_str("pub") {
+    Some("true") => true
+    Some("false") => false
+    _ => is_pub
+  }
+
+  let mut off : Int32 = 0
+  let mut max_align : Int32 = 1
+  let offsets : Array[#(field : String, offset : Int32)] = []
+  for f in fields {
+    let #(size~, align~) = match c_abi_field_layout(ctx, f.ty) {
+      Ok(v) => v
+      Err(reason) =>
+        fail_elab(
+          "[F006] \{label} on '\{name}': field '\{f.name}' has \{reason}",
+          f.span,
+        )
+    }
+    let foff = align_up_i32(off, align)
+    offsets.push(#(field = f.name, offset = foff))
+    off = foff + size
+    if align > max_align {
+      max_align = align
+    }
+  }
+  let total_size = align_up_i32(off, max_align)
+
+  if parsed.get_int("size") is Some(exp_size) {
+    if total_size != exp_size {
+      let err_span = parsed.value_span("size").unwrap_or(span)
+      fail_elab(
+        "\{label} on '\{name}': C11 size mismatch (expected \{exp_size} bytes, computed \{total_size} bytes)",
+        err_span,
+      )
+    }
+  }
+  if parsed.get_int("align") is Some(exp_align) {
+    if max_align != exp_align {
+      let err_span = parsed.value_span("align").unwrap_or(span)
+      fail_elab(
+        "\{label} on '\{name}': C11 alignment mismatch (expected \{exp_align} bytes, computed \{max_align} bytes)",
+        err_span,
+      )
+    }
+  }
+
+  parsed.record_ide(ctx, target~)
+
+  let ty_id = raw_id(name)
+  let items : Array[@elab.Quote] = []
+
+  let h_sz = item_head(
+    "Compile-time C11 byte size of `\{name}` (\{total_size} bytes).",
+    emit_pub,
+    inline_attr=true,
+  )
+  items.push(
+    @graft.quote! {
+      $(h_sz)fn $ty_id::c_size() -> Int32 {
+        $total_size
+      }
+    },
+  )
+
+  let h_al = item_head(
+    "Compile-time C11 natural alignment of `\{name}` (\{max_align} bytes).",
+    emit_pub,
+    inline_attr=true,
+  )
+  items.push(
+    @graft.quote! {
+      $(h_al)fn $ty_id::c_align() -> Int32 {
+        $max_align
+      }
+    },
+  )
+
+  for entry in offsets {
+    let #(field~, offset~) = entry
+    let off_id = raw_id("c_offset_\{field}")
+    let h_off = item_head(
+      "Compile-time C11 byte offset of field `\{field}` in `\{name}` (\{offset}).",
+      emit_pub,
+      inline_attr=true,
+    )
+    items.push(
+      @graft.quote! {
+        $(h_off)fn $ty_id::$off_id() -> Int32 {
+          $offset
+        }
+      },
+    )
+  }
+
+  let detail = "\{sname} \{name} (size=\{total_size}, align=\{max_align}, \{fields.length()} fields)"
+  @elab.DeclOut::items(@elab.Quote::items(items), detail~)
+}
+
+///|
+/// Cursor-time IDE hook for `#@ffi.c_struct(...)`.
+#graft.ide_elab("c_struct")
+pub fn ide_c_struct(ctx : @elab.IdeCtx, site : @elab.IdeSite) -> @elab.IdeOut {
+  c_struct_schema(schema_name(site.macro_alias, "c_struct")).ide(ctx, site)
+}

@@ -1,0 +1,433 @@
+///|
+/// Scoped RC liveness arena that retains temporary marshaled buffers across a
+/// C foreign call. Always release with `defer arena.release()`.
+struct CallArena {
+  pinned_bytes : Array[Bytes]
+  pinned_fixed : Array[FixedArray[Byte]]
+  pinned_strings : Array[String]
+}
+
+///|
+/// Creates an empty `CallArena`.
+pub fn CallArena::new() -> CallArena {
+  { pinned_bytes: [], pinned_fixed: [], pinned_strings: [], }
+}
+
+///|
+/// Pins `bytes` inside `self` and returns it unchanged.
+pub fn CallArena::pin_bytes(self : CallArena, bytes : Bytes) -> Bytes {
+  self.pinned_bytes.push(bytes)
+  bytes
+}
+
+///|
+/// Pins `buf` inside `self` and returns it unchanged.
+pub fn CallArena::pin_fixed(
+  self : CallArena,
+  buf : FixedArray[Byte],
+) -> FixedArray[Byte] {
+  self.pinned_fixed.push(buf)
+  buf
+}
+
+///|
+/// Pins `s` inside `self` and returns it unchanged.
+pub fn CallArena::pin_string(self : CallArena, s : String) -> String {
+  self.pinned_strings.push(s)
+  s
+}
+
+///|
+/// Returns the total number of pinned GC owners currently held by `self`.
+pub fn CallArena::pinned_count(self : CallArena) -> Int32 {
+  self.pinned_bytes.length() + self.pinned_fixed.length() +
+    self.pinned_strings.length()
+}
+
+///|
+/// Runs `keep_alive_*` RC barriers for every pinned buffer and clears the arena.
+pub fn CallArena::release(self : CallArena) -> Unit {
+  for b in self.pinned_bytes {
+    @ffi_c.keep_alive_bytes(b)
+  }
+  for fb in self.pinned_fixed {
+    @ffi_c.keep_alive_fixed_bytes(fb)
+  }
+  for s in self.pinned_strings {
+    @ffi_c.keep_alive_string(s)
+  }
+  self.pinned_bytes.clear()
+  self.pinned_fixed.clear()
+  self.pinned_strings.clear()
+}
+
+///|
+/// C status-code interpretation rule threaded via `using (rule : StatusRule)`.
+#derive(Eq, Debug)
+pub(all) enum StatusRule {
+  NonZero
+  Negative
+  Errno
+}
+
+///|
+/// Validates a C `Int32` status return under the ambient `StatusRule`.
+pub fn check_status(status : Int32) using (
+  rule : StatusRule,
+) -> Int32 raise @ffi.FfiError {
+  match rule {
+    NonZero =>
+      if status != 0 {
+        raise @ffi.OsError(status)
+      }
+    Negative =>
+      if status < 0 {
+        raise @ffi.OsError(status)
+      }
+    Errno =>
+      if status < 0 {
+        raise @ffi.OsError(@ffi_c.read_errno())
+      }
+  }
+  status
+}
+
+///|
+/// Marshals a MoonBit argument into its C11 ABI parameter type (`Self::Abi`),
+/// pinning temporary GC owners in `CallArena`.
+pub(open) trait CArg {
+  type Abi
+  fn marshal(self : Self, arena : CallArena) -> Self::Abi raise @ffi.FfiError
+}
+
+///|
+/// MoonBit `Bool` maps to 4-byte C11 `int32_t` (not 1-byte C99 `_Bool`).
+pub impl CArg for Bool {
+  type Abi = Int32
+  fn marshal(self, _arena) {
+    if self { 1 } else { 0 }
+  }
+}
+
+///|
+pub impl CArg for Byte {
+  type Abi = Byte
+  fn marshal(self, _arena) {
+    self
+  }
+}
+
+///|
+pub impl CArg for Int16 {
+  type Abi = Int16
+  fn marshal(self, _arena) {
+    self
+  }
+}
+
+///|
+pub impl CArg for UInt16 {
+  type Abi = UInt16
+  fn marshal(self, _arena) {
+    self
+  }
+}
+
+///|
+pub impl CArg for Int32 {
+  type Abi = Int32
+  fn marshal(self, _arena) {
+    self
+  }
+}
+
+///|
+pub impl CArg for UInt32 {
+  type Abi = UInt32
+  fn marshal(self, _arena) {
+    self
+  }
+}
+
+///|
+pub impl CArg for Int64 {
+  type Abi = Int64
+  fn marshal(self, _arena) {
+    self
+  }
+}
+
+///|
+pub impl CArg for UInt64 {
+  type Abi = UInt64
+  fn marshal(self, _arena) {
+    self
+  }
+}
+
+///|
+pub impl CArg for Float {
+  type Abi = Float
+  fn marshal(self, _arena) {
+    self
+  }
+}
+
+///|
+pub impl CArg for Double {
+  type Abi = Double
+  fn marshal(self, _arena) {
+    self
+  }
+}
+
+///|
+/// Interior-NUL-checked UTF-8 `String` marshaled to pinned NUL-terminated `Bytes`.
+pub impl CArg for String {
+  type Abi = Bytes
+  fn marshal(self, arena) {
+    let cs = @ffi.CString::from_string(self)
+    arena.pin_bytes(cs.as_bytes())
+  }
+}
+
+///|
+pub impl CArg for @ffi.CString {
+  type Abi = Bytes
+  fn marshal(self, arena) {
+    arena.pin_bytes(self.as_bytes())
+  }
+}
+
+///|
+pub impl CArg for Bytes {
+  type Abi = Bytes
+  fn marshal(self, arena) {
+    arena.pin_bytes(self)
+  }
+}
+
+///|
+pub impl CArg for FixedArray[Byte] {
+  type Abi = FixedArray[Byte]
+  fn marshal(self, arena) {
+    arena.pin_fixed(self)
+  }
+}
+
+///|
+/// Projects a positional argument tuple `Args` into its C11 ABI parameter tuple.
+pub type CArgTypes[Args : Tuple] = match Args {
+  () => ()
+  (H, ..Tail) => (H::Abi, ..CArgTypes[Tail])
+}
+
+///|
+#doc(hidden)
+pub type CArgNeedsPin[H] = match H {
+  Bool => false
+  Byte => false
+  Int16 => false
+  UInt16 => false
+  Int32 => false
+  UInt32 => false
+  Int64 => false
+  UInt64 => false
+  Float => false
+  Double => false
+  _ => true
+}
+
+///|
+#doc(hidden)
+pub type CArgsNeedArena[Args : Tuple] = match Args {
+  () => false
+  (H, ..Tail) => match CArgNeedsPin[H] {
+    true => true
+    false => CArgsNeedArena[Tail]
+  }
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[H : CArg] marshal_scalar_arg(h : H) -> H::Abi {
+  #inline match H {
+    Bool => if h { 1 } else { 0 }
+    Byte => h
+    Int16 => h
+    UInt16 => h
+    Int32 => h
+    UInt32 => h
+    Int64 => h
+    UInt64 => h
+    Float => h
+    Double => h
+    _ => @graft.compile_error!("marshal_scalar_arg requires a scalar CArg")
+  }
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[Args : Tuple] marshal_scalar_args(
+  args : Args,
+) -> CArgTypes[Args] where All[Args, CArg] {
+  #inline match Args {
+    () => ()
+    (H, ..Tail) => {
+      let (h, tail) = @tuple.split_head(args)
+      let mh : H::Abi = marshal_scalar_arg[H](h)
+      let mtail : CArgTypes[Tail] = marshal_scalar_args[Tail](tail)
+      @tuple.cons_head(mh, mtail)
+    }
+  }
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[Args : Tuple, Out] marshal_scalar_args_with_out(
+  args : Args,
+  out : Ref[Out],
+) -> @tuple.Concat[CArgTypes[Args], (Ref[Out],)] where All[Args, CArg] {
+  #inline match Args {
+    () => (out,)
+    (H, ..Tail) => {
+      let (h, tail) = @tuple.split_head(args)
+      let mh : H::Abi = marshal_scalar_arg[H](h)
+      let mtail : @tuple.Concat[CArgTypes[Tail], (
+        Ref[Out],
+      )] = marshal_scalar_args_with_out[Tail, Out](tail, out)
+      @tuple.cons_head(mh, mtail)
+    }
+  }
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[H : CArg] marshal_arg(
+  h : H,
+  arena : CallArena,
+) -> H::Abi raise @ffi.FfiError {
+  #inline match H {
+    Bool => if h { 1 } else { 0 }
+    Byte => h
+    Int16 => h
+    UInt16 => h
+    Int32 => h
+    UInt32 => h
+    Int64 => h
+    UInt64 => h
+    Float => h
+    Double => h
+    String => {
+      let cs = @ffi.CString::from_string(h)
+      arena.pin_bytes(cs.as_bytes())
+    }
+    @ffi.CString => arena.pin_bytes(h.as_bytes())
+    Bytes => arena.pin_bytes(h)
+    FixedArray[Byte] => arena.pin_fixed(h)
+    _ => h.marshal(arena)
+  }
+}
+
+///|
+/// Marshals a positional argument tuple `Args` into `CArgTypes[Args]`, pinning
+/// GC-managed buffers in the ambient `CallArena`.
+#graft.monomorph
+pub fn[Args : Tuple] marshal_args(args : Args) using (
+  arena : CallArena,
+) -> CArgTypes[Args] raise @ffi.FfiError where All[Args, CArg] {
+  #inline match Args {
+    () => ()
+    (H, ..Tail) => {
+      let (h, tail) = @tuple.split_head(args)
+      let mh : H::Abi = marshal_arg[H](h, arena)
+      let mtail : CArgTypes[Tail] = marshal_args[Tail](tail)
+      @tuple.cons_head(mh, mtail)
+    }
+  }
+}
+
+///|
+/// Marshals `args`, pinning any GC-managed buffers in a scoped `CallArena`
+/// (zero allocation for scalar-only calls), invokes `raw`, and releases pinned
+/// buffers via `defer arena.release()`.
+#graft.monomorph
+pub fn[Args : Tuple, R] call(
+  raw : Fn[CArgTypes[Args], R],
+  args : Args,
+) -> R raise @ffi.FfiError where All[Args, CArg] {
+  #inline match CArgsNeedArena[Args] {
+    false => @tuple.call_tupled(raw, marshal_scalar_args[Args](args))
+    true => {
+      given arena : CallArena = CallArena::new()
+      defer arena.release()
+      let abi_args : CArgTypes[Args] = marshal_args[Args](args)
+      @tuple.call_tupled(raw, abi_args)
+    }
+  }
+}
+
+///|
+/// Invokes `raw` via `call` and validates its `Int32` status under `StatusRule`.
+#graft.monomorph
+pub fn[Args : Tuple] call_status(
+  raw : Fn[CArgTypes[Args], Int32],
+  args : Args,
+) using (rule : StatusRule) -> Int32 raise @ffi.FfiError where All[Args, CArg] {
+  check_status(call[Args, Int32](raw, args))
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[Args : Tuple, Out] marshal_args_with_out(
+  args : Args,
+  out : Ref[Out],
+) using (arena : CallArena) -> @tuple.Concat[CArgTypes[Args], (
+  Ref[Out],
+)] raise @ffi.FfiError where All[Args, CArg] {
+  #inline match Args {
+    () => (out,)
+    (H, ..Tail) => {
+      let (h, tail) = @tuple.split_head(args)
+      let mh : H::Abi = marshal_arg[H](h, arena)
+      let mtail : @tuple.Concat[CArgTypes[Tail], (
+        Ref[Out],
+      )] = marshal_args_with_out[Tail, Out](tail, out)
+      @tuple.cons_head(mh, mtail)
+    }
+  }
+}
+
+///|
+/// Marshals `args`, appends a `Ref[Out]` out-parameter initialized with
+/// `placeholder`, checks the `Int32` status under `StatusRule`, and returns
+/// `out.val`.
+#graft.monomorph
+pub fn[Args : Tuple, Out] call_out(
+  raw : Fn[@tuple.Concat[CArgTypes[Args], (Ref[Out],)], Int32],
+  args : Args,
+  placeholder : Out,
+) using (rule : StatusRule) -> Out raise @ffi.FfiError where All[Args, CArg] {
+  let out : Ref[Out] = Ref(placeholder)
+  #inline match CArgsNeedArena[Args] {
+    false => {
+      let full_args = marshal_scalar_args_with_out[Args, Out](args, out)
+      let status = @tuple.call_tupled(raw, full_args)
+      ignore(check_status(status))
+      out.val
+    }
+    true => {
+      given arena : CallArena = CallArena::new()
+      defer arena.release()
+      let full_args = marshal_args_with_out[Args, Out](args, out)
+      let status = @tuple.call_tupled(raw, full_args)
+      ignore(check_status(status))
+      out.val
+    }
+  }
+}

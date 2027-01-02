@@ -1,0 +1,461 @@
+///|
+fn is_ident_start(ch : UInt16) -> Bool {
+  let code = ch.to_int()
+  if code > 0x7F {
+    return false
+  }
+  let c = code.unsafe_to_char()
+  c.is_ascii_alphabetic() || c == '_'
+}
+
+///|
+fn is_ident_continue(ch : UInt16) -> Bool {
+  let code = ch.to_int()
+  if code > 0x7F {
+    return false
+  }
+  let c = code.unsafe_to_char()
+  c.is_ascii_alphabetic() || c.is_ascii_digit() || c == '_'
+}
+
+///|
+fn is_valid_ident(s : String) -> Bool {
+  if s.is_empty() {
+    return false
+  }
+  if !is_ident_start(s.code_unit_at(0)) {
+    return false
+  }
+  for i in 1..<s.length() {
+    if !is_ident_continue(s.code_unit_at(i)) {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn macro_alias_or_default(macro_alias : String) -> String {
+  let alias_ = macro_alias.trim().to_owned()
+  if alias_.is_empty() {
+    "ffi"
+  } else {
+    alias_
+  }
+}
+
+///|
+fn attr_label(macro_alias : String, name : String) -> String {
+  "#@\{macro_alias_or_default(macro_alias)}.\{name}"
+}
+
+///|
+fn expr_label(macro_alias : String, name : String) -> String {
+  "@\{macro_alias_or_default(macro_alias)}.\{name}!"
+}
+
+///|
+fn schema_name(macro_alias : String, name : String) -> String {
+  "\{macro_alias_or_default(macro_alias)}.\{name}"
+}
+
+///|
+fn to_snake_case(s : String) -> String {
+  let sb = StringBuilder()
+  let len = s.length()
+  let mut prev_lower = false
+  let mut prev_upper = false
+  for i in 0..<len {
+    let cu = s.code_unit_at(i).to_int()
+    if cu <= 0x7F {
+      let c = cu.unsafe_to_char()
+      if c.is_ascii_uppercase() {
+        let next_lower = if i + 1 < len {
+          let ncu = s.code_unit_at(i + 1).to_int()
+          ncu <= 0x7F && ncu.unsafe_to_char().is_ascii_lowercase()
+        } else {
+          false
+        }
+        if i > 0 && (prev_lower || (prev_upper && next_lower)) {
+          sb.write_char('_')
+        }
+        sb.write_char((cu + 32).unsafe_to_char())
+        prev_lower = false
+        prev_upper = true
+      } else if c == '_' {
+        sb.write_char('_')
+        prev_lower = false
+        prev_upper = false
+      } else {
+        sb.write_char(c)
+        prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit()
+        prev_upper = false
+      }
+    } else {
+      sb.write_string(s.clamped_view(start=i, end=i + 1).to_owned())
+      prev_lower = false
+      prev_upper = false
+    }
+  }
+  sb.to_string()
+}
+
+///|
+fn split_name_list(raw : String) -> Array[String] {
+  let out : Array[String] = []
+  for part in raw.split(",") {
+    for sub in part.to_owned().split("|") {
+      let t = sub.to_owned().trim().to_owned()
+      if !t.is_empty() {
+        out.push(t)
+      }
+    }
+  }
+  out
+}
+
+///|
+priv enum PkgTarget {
+  Bare
+  Alias(String)
+}
+
+///|
+fn normalize_pkg_alias(raw : String) -> String {
+  let mut s = raw.trim().to_owned()
+  if s.has_prefix("@") {
+    s = s.clamped_view(start=1, end=s.length()).to_owned()
+  }
+  if s.has_suffix(".") {
+    s = s.clamped_view(start=0, end=s.length() - 1).to_owned()
+  }
+  s.trim().to_owned()
+}
+
+///|
+fn resolve_pkg_target(
+  override_opt : String?,
+  default_alias : String,
+) -> PkgTarget {
+  match override_opt {
+    Some(p) => {
+      let al = normalize_pkg_alias(p)
+      if al.is_empty() {
+        Bare
+      } else {
+        Alias(al)
+      }
+    }
+    None => if default_alias.is_empty() { Bare } else { Alias(default_alias) }
+  }
+}
+
+///|
+fn raw_id(name : String) -> @elab.Ident {
+  @elab.Ident::raw(name)
+}
+
+///|
+fn expr_stx(raw : String, span : @elab.Span) -> @elab.Syntax {
+  @elab.Syntax::from_raw(raw, kind=Expr, span~)
+}
+
+///|
+fn trim_start_quote(q : @elab.Quote) -> @elab.Quote {
+  let nodes = q.nodes.copy()
+  while !nodes.is_empty() {
+    match nodes[0] {
+      Tokens(s) => {
+        let t = s.trim_start().to_owned()
+        if t.is_empty() {
+          ignore(nodes.remove(0))
+        } else {
+          nodes[0] = Tokens(t)
+          break
+        }
+      }
+      _ => break
+    }
+  }
+  { nodes, }
+}
+
+///|
+fn trim_end_quote(q : @elab.Quote) -> @elab.Quote {
+  let nodes = q.nodes.copy()
+  while !nodes.is_empty() {
+    let last = nodes.length() - 1
+    match nodes[last] {
+      Tokens(s) => {
+        let t = s.trim_end().to_owned()
+        if t.is_empty() {
+          ignore(nodes.pop())
+        } else {
+          nodes[last] = Tokens(t)
+          break
+        }
+      }
+      _ => break
+    }
+  }
+  { nodes, }
+}
+
+///|
+fn trim_quote(q : @elab.Quote) -> @elab.Quote {
+  trim_end_quote(trim_start_quote(q))
+}
+
+///|
+fn pkg_sym(target : PkgTarget, sym : String) -> @elab.Quote {
+  let sym_id = @elab.Ident::raw(sym)
+  match target {
+    Bare => trim_quote(@graft.quote! { $sym_id })
+    Alias(al) => {
+      let al_id = @elab.Ident::raw(al)
+      trim_quote(@graft.quote! { @$al_id.$sym_id })
+    }
+  }
+}
+
+///|
+fn item_attrs(
+  doc : String,
+  is_pub : Bool,
+  inline_attr~ : Bool = false,
+) -> @elab.Quote {
+  let parts : Array[@elab.Quote] = []
+  if !doc.is_empty() {
+    parts.push(@elab.Quote::doc(doc))
+  }
+  if !is_pub {
+    parts.push(
+      trim_start_quote(
+        @graft.quote! {
+          #warnings("-unused_value")
+        },
+      ),
+    )
+  }
+  if inline_attr {
+    parts.push(
+      trim_start_quote(
+        @graft.quote! {
+          #inline
+        },
+      ),
+    )
+  }
+  @elab.Quote::join(parts, "")
+}
+
+///|
+fn item_head(
+  doc : String,
+  is_pub : Bool,
+  inline_attr~ : Bool = false,
+) -> @elab.Quote {
+  let attrs = item_attrs(doc, is_pub, inline_attr~)
+  if is_pub {
+    let pub_q = trim_start_quote(@graft.quote! { pub })
+    @elab.Quote::join([attrs, pub_q], "")
+  } else {
+    attrs
+  }
+}
+
+///|
+fn priv_prefix(is_pub : Bool) -> @elab.Quote {
+  if !is_pub {
+    trim_start_quote(@graft.quote! { priv })
+  } else {
+    @elab.Quote::empty()
+  }
+}
+
+///|
+fn typed_param(name : String, ty : @elab.Ty) -> @elab.Quote {
+  let p_id = @elab.Ident::raw(name)
+  trim_quote(@graft.quote! { $p_id : $ty })
+}
+
+///|
+fn raise_clause(can_raise : Bool, err_sym : @elab.Quote) -> @elab.Quote {
+  if !can_raise {
+    @elab.Quote::empty()
+  } else {
+    trim_end_quote(@graft.quote! { raise $err_sym })
+  }
+}
+
+///|
+fn[T] fail_elab(msg : String, span : @elab.Span) -> T raise @elab.ElabFail {
+  raise @elab.ElabFail::Failed(@elab.Diag::error(msg, span~))
+}
+
+///|
+fn is_variadic_libc_symbol(sym : String) -> Bool {
+  match sym {
+    "open"
+    | "openat"
+    | "fcntl"
+    | "ioctl"
+    | "prctl"
+    | "printf"
+    | "fprintf"
+    | "sprintf"
+    | "snprintf"
+    | "sscanf"
+    | "syslog"
+    | "execl"
+    | "execlp"
+    | "execle" => true
+    _ => false
+  }
+}
+
+///|
+fn has_safe_bool_wrapper_prefix(sym : String) -> Bool {
+  sym.has_prefix("mbt_") || sym.has_prefix("moonbit_")
+}
+
+///|
+fn ty_is_nullable(ty : @elab.Ty) -> Bool {
+  match ty {
+    Option(_) => true
+    Named(tref, args) => tref.name == "Option" && args.length() == 1
+    _ => false
+  }
+}
+
+///|
+fn ty_contains_bool(ty : @elab.Ty) -> Bool {
+  match ty {
+    Prim(Bool) => true
+    Named(tref, args) => {
+      if tref.name == "Bool" && args.is_empty() {
+        return true
+      }
+      for arg in args {
+        if ty_contains_bool(arg) {
+          return true
+        }
+      }
+      false
+    }
+    Option(inner) => ty_contains_bool(inner)
+    Tuple(elems) => {
+      for elem in elems {
+        if ty_contains_bool(elem) {
+          return true
+        }
+      }
+      false
+    }
+    NamedTuple(fields) => {
+      for pair in fields {
+        if ty_contains_bool(pair.1) {
+          return true
+        }
+      }
+      false
+    }
+    Arrow(params~, ret~, err~, ..) => {
+      for p in params {
+        if ty_contains_bool(p) {
+          return true
+        }
+      }
+      if ty_contains_bool(ret) {
+        return true
+      }
+      match err {
+        RaiseTy(et) => ty_contains_bool(et)
+        _ => false
+      }
+    }
+    _ => false
+  }
+}
+
+///|
+fn ty_is_bool(ty : @elab.Ty) -> Bool {
+  match ty {
+    Prim(Bool) => true
+    Named(tref, []) => tref.name == "Bool"
+    _ => false
+  }
+}
+
+///|
+fn ty_is_unit(ty : @elab.Ty) -> Bool {
+  match ty {
+    Prim(Unit) => true
+    Named(tref, []) => tref.name == "Unit"
+    _ => false
+  }
+}
+
+///|
+fn ty_is_int32(ty : @elab.Ty) -> Bool {
+  match ty {
+    Prim(Int) => true
+    Named(tref, []) => tref.name == "Int" || tref.name == "Int32"
+    _ => false
+  }
+}
+
+///|
+fn ty_is_uint32(ty : @elab.Ty) -> Bool {
+  match ty {
+    Prim(UInt) => true
+    Named(tref, []) => tref.name == "UInt" || tref.name == "UInt32"
+    _ => false
+  }
+}
+
+///|
+fn ty_is_int64(ty : @elab.Ty) -> Bool {
+  match ty {
+    Prim(Int64) => true
+    Named(tref, []) => tref.name == "Int64"
+    _ => false
+  }
+}
+
+///|
+fn ty_is_uint64(ty : @elab.Ty) -> Bool {
+  match ty {
+    Prim(UInt64) => true
+    Named(tref, []) => tref.name == "UInt64"
+    _ => false
+  }
+}
+
+///|
+fn ty_is_string(ty : @elab.Ty) -> Bool {
+  match ty {
+    Prim(String) => true
+    Named(tref, []) => tref.name == "String"
+    _ => false
+  }
+}
+
+///|
+fn ty_is_bytes(ty : @elab.Ty) -> Bool {
+  match ty {
+    Prim(Bytes) => true
+    Named(tref, []) => tref.name == "Bytes"
+    _ => false
+  }
+}
+
+///|
+fn ty_is_fixed_bytes(ty : @elab.Ty) -> Bool {
+  match ty {
+    Named(tref, [Prim(Byte)]) => tref.name == "FixedArray"
+    Named(tref, [Named(inner, [])]) =>
+      tref.name == "FixedArray" && inner.name == "Byte"
+    _ => false
+  }
+}

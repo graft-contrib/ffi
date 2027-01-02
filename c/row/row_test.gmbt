@@ -1,0 +1,248 @@
+///|
+#derive(Eq, Debug)
+pub(all) struct PollEvent {
+  tag : Byte
+  fd : Int32
+  flags : UInt16
+  userdata : UInt64
+  active : Bool
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct Pair32 {
+  a : Int32
+  b : Int32
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct TupleHeader(Byte, UInt32, UInt64)
+
+///|
+#derive(Eq, Debug)
+pub(all) struct NetHeader {
+  tag : Byte
+  port : @repr.Be[UInt16]
+  seq : @repr.Le[UInt32]
+  magic : @repr.Bytes4
+}
+
+///|
+fn raw_c_open_sim(path : Bytes, read_only : Int32, mode : UInt32) -> Int32 {
+  if path.length() <= 1 || mode == 0U {
+    return -22
+  }
+  path.length() - 1 + read_only * 100 + mode.reinterpret_as_int()
+}
+
+///|
+fn raw_c_open_out_sim(
+  path : Bytes,
+  create : Int32,
+  out : Ref[UInt64],
+) -> Int32 {
+  if create == 0 {
+    @ffi_c.set_errno(13)
+    return -1
+  }
+  out.val = (path.length() - 1).to_uint64() + 1000UL
+  0
+}
+
+///|
+fn raw_scalar_out_sim(a : Int32, enabled : Int32, out : Ref[Int32]) -> Int32 {
+  if enabled == 0 {
+    return 1
+  }
+  out.val = a * 2
+  0
+}
+
+///|
+test "ffi/c/row: row size, encode, decode, field read, and zero-padding" {
+  // Empty row edge case
+  assert_eq(@row.size[#()](), 0)
+  assert_eq(@row.align[#()](), 1)
+  assert_eq(@row.encode_row(#()), b"")
+  ignore(@row.decode_row[#()](b""))
+
+  let row : #(kind : Byte, id : UInt32, stamp : UInt64) = #(
+    kind = b'\x2A',
+    id = 0x0102_0304U,
+    stamp = 0x1122_3344_5566_7788UL,
+  )
+  assert_eq(@row.size[#(kind : Byte, id : UInt32, stamp : UInt64)](), 16)
+  assert_eq(@row.align[#(kind : Byte, id : UInt32, stamp : UInt64)](), 8)
+  assert_eq(
+    @row.field_offset[#(kind : Byte, id : UInt32, stamp : UInt64), "stamp"](),
+    8,
+  )
+  let raw = @row.encode_row(row)
+  assert_eq(raw.length(), 16)
+  assert_eq(raw[0], b'\x2A')
+  assert_eq(raw[1], b'\x00')
+  assert_eq(raw[2], b'\x00')
+  assert_eq(raw[3], b'\x00')
+  let back = @row.decode_row[#(kind : Byte, id : UInt32, stamp : UInt64)](raw)
+  assert_eq(back.kind, b'\x2A')
+  assert_eq(back.id, 0x0102_0304U)
+  assert_eq(back.stamp, 0x1122_3344_5566_7788UL)
+
+  let stamp : UInt64 = @row.read_field[#(
+    kind : Byte,
+    id : UInt32,
+    stamp : UInt64,
+  ), "stamp"](raw)
+  assert_eq(stamp, 0x1122_3344_5566_7788UL)
+
+  let bad_len = try {
+    ignore(
+      @row.decode_row[#(kind : Byte, id : UInt32, stamp : UInt64)](b"\x01\x02"),
+    )
+    false
+  } catch {
+    @repr.LengthMismatch(expected=16, actual=2) => true
+    _ => false
+  }
+  assert_true(bad_len)
+}
+
+///|
+test "ffi/c/row: record and tuple struct layout, check_layout, codecs, and field reads" {
+  assert_eq(@row.size[PollEvent](), 32)
+  assert_eq(@row.align[PollEvent](), 8)
+  assert_eq(@row.struct_field_offset[PollEvent, "tag"](), 0)
+  assert_eq(@row.struct_field_offset[PollEvent, "fd"](), 4)
+  assert_eq(@row.struct_field_offset[PollEvent, "flags"](), 8)
+  assert_eq(@row.struct_field_offset[PollEvent, "userdata"](), 16)
+  assert_eq(@row.struct_field_offset[PollEvent, "active"](), 24)
+  @row.check_layout[PollEvent, 32, 8]()
+  @row.check_layout[Pair32, 8, 8]()
+
+  let ev : PollEvent = {
+    tag: b'\x7F',
+    fd: 42,
+    flags: 0x0005,
+    userdata: 0xDEAD_BEEF_CAFE_BABEUL,
+    active: true,
+  }
+  let encoded = @row.encode_struct(ev)
+  assert_eq(encoded.length(), 32)
+  let rs = @repr.ReadSlice::from_bytes(encoded)
+  assert_true(rs.is_zero_range(1, 3))
+  assert_true(rs.is_zero_range(10, 6))
+  assert_true(rs.is_zero_range(25, 7))
+  let decoded : PollEvent = @row.decode_struct(encoded)
+  assert_eq(decoded, ev)
+
+  let ud : UInt64 = @row.read_struct_field[PollEvent, "userdata"](encoded)
+  assert_eq(ud, 0xDEAD_BEEF_CAFE_BABEUL)
+  let fd : Int32 = @row.read_struct_field[PollEvent, "fd"](encoded)
+  assert_eq(fd, 42)
+  let active : Bool = @row.read_struct_field[PollEvent, "active"](encoded)
+  assert_true(active)
+
+  // Endian wrappers and fixed byte arrays
+  // tag(0,1) port(2,2) seq(4,4) magic(8,4) => size=12, align=4
+  @row.check_layout[NetHeader, 12, 4]()
+  assert_eq(@row.struct_field_offset[NetHeader, "port"](), 2)
+  assert_eq(@row.struct_field_offset[NetHeader, "seq"](), 4)
+  assert_eq(@row.struct_field_offset[NetHeader, "magic"](), 8)
+  let nh : NetHeader = {
+    tag: b'\x01',
+    port: @repr.Be(0x1234),
+    seq: @repr.Le(0xAABB_CCDD),
+    magic: @repr.Bytes4::from_bytes(b"GFT1"),
+  }
+  let nh_bytes = @row.encode_struct(nh)
+  assert_eq(nh_bytes[2], b'\x12')
+  assert_eq(nh_bytes[3], b'\x34')
+  let nh_back : NetHeader = @row.decode_struct(nh_bytes)
+  assert_eq(nh_back, nh)
+
+  // Tuple struct support
+  assert_eq(@row.size[TupleHeader](), 16)
+  assert_eq(@row.align[TupleHeader](), 8)
+  @row.check_layout[TupleHeader, 16, 8]()
+  let hdr = TupleHeader(b'\x05', 0xAABB_CCDD, 0x0102_0304_0506_0708UL)
+  let hdr_bytes = @row.encode_struct(hdr)
+  assert_eq(hdr_bytes.length(), 16)
+  assert_true(@repr.ReadSlice::from_bytes(hdr_bytes).is_zero_range(1, 3))
+  assert_eq(@row.decode_struct[TupleHeader](hdr_bytes), hdr)
+}
+
+///|
+test "ffi/c/row: marshal_args, call, call_status, and call_out" {
+  let arena = @row.CallArena::new()
+  defer arena.release()
+  given _arena : @row.CallArena = arena
+  let (m_path, m_ro, m_mode) = @row.marshal_args(("/tmp/ok", true, 5U))
+  assert_eq(arena.pinned_count(), 1)
+  assert_eq(m_path.length(), 8)
+  assert_eq(m_ro, 1)
+  assert_eq(m_mode, 5U)
+
+  // High-level args (String -> CString Bytes, Bool -> Int32) with type inference
+  let direct = @row.call(raw_c_open_sim, ("/etc/hosts", true, 5U))
+  assert_eq(direct, 10 + 100 + 5)
+
+  let got_nul = try {
+    ignore(@row.call(raw_c_open_sim, ("bad\u{0}path", false, 1U)))
+    false
+  } catch {
+    @ffi.InteriorNul(3) => true
+    _ => false
+  }
+  assert_true(got_nul)
+
+  given _neg_rule : @row.StatusRule = @row.Negative
+  let ok_fd = @row.call_status(raw_c_open_sim, ("/tmp/ok", false, 3U))
+  assert_eq(ok_fd, 7 + 3)
+
+  // Raw ABI args (Bytes, Int32, UInt32) work directly via CArg
+  let raw_ok = @row.call_status(raw_c_open_sim, (m_path, 1, 3U))
+  assert_eq(raw_ok, 7 + 100 + 3)
+
+  let neg_code = try {
+    ignore(@row.call_status(raw_c_open_sim, ("/tmp/ok", false, 0U)))
+    0
+  } catch {
+    @ffi.OsError(c) => c
+    _ => 0
+  }
+  assert_eq(neg_code, -22)
+
+  let handle = @row.call_out(
+    raw_c_open_out_sim,
+    ("/var/db", true),
+    0UL,
+    using rule = @row.Errno,
+  )
+  assert_eq(handle, 1007UL)
+
+  let errno_code = try {
+    ignore(
+      @row.call_out(
+        raw_c_open_out_sim,
+        ("/var/db", false),
+        0UL,
+        using rule = @row.Errno,
+      ),
+    )
+    0
+  } catch {
+    @ffi.OsError(c) => c
+    _ => 0
+  }
+  assert_eq(errno_code, 13)
+
+  // Scalar-only call_out lowers without CallArena allocation
+  let doubled = @row.call_out(
+    raw_scalar_out_sim,
+    (21, true),
+    0,
+    using rule = @row.NonZero,
+  )
+  assert_eq(doubled, 42)
+}

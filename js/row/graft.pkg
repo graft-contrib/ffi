@@ -1,0 +1,8 @@
+// Public API exposes Graft-only #graft.monomorph functions over NamedTuple, Tuple, and FromStruct[T].
+mbt_compat = "off"
+
+uses {
+  "graft-contrib/ffi",
+  "graft-contrib/ffi/js" @ffi_js,
+  "graft-lang/std/tuple",
+}

@@ -1,0 +1,31 @@
+///|
+#derive(Eq, Debug)
+priv struct StaticWasmCmd {
+  op : Byte
+  x : Float
+  y : Float
+  color : UInt32
+  visible : Bool
+}
+
+///|
+test "ffi/wasm/row: WasmPackedSize, WasmFieldOffset, and check_size" {
+  assert_eq(size[#(tag : Byte, seq : UInt32, ts : UInt64)](), 13)
+  assert_eq(field_offset[#(tag : Byte, seq : UInt32, ts : UInt64), "ts"](), 5)
+  assert_eq(size[StaticWasmCmd](), 14)
+  assert_eq(struct_field_offset[StaticWasmCmd, "op"](), 0)
+  assert_eq(struct_field_offset[StaticWasmCmd, "color"](), 9)
+  assert_eq(struct_field_offset[StaticWasmCmd, "visible"](), 13)
+  check_size[StaticWasmCmd, 14]()
+  let cmd : StaticWasmCmd = {
+    op: b'\x01',
+    x: 1.5,
+    y: -2.0,
+    color: 0xAABB_CCDD,
+    visible: true,
+  }
+  let packed = pack_struct(cmd)
+  assert_eq(packed.length(), size[StaticWasmCmd]())
+  let unpacked : StaticWasmCmd = unpack_struct(packed)
+  assert_eq(unpacked, cmd)
+}

@@ -1,0 +1,187 @@
+///|
+fn js_object_schema(name : String) -> @schema.AttrSchema {
+  @schema.AttrSchema::new(
+    name,
+    keys=[
+      @schema.AttrKeySpec::new(
+        "js_pkg",
+        Str,
+        doc="Override `@js` package qualifier.",
+      ),
+      @schema.AttrKeySpec::new(
+        "ffi_pkg",
+        Str,
+        doc="Override `@ffi` package qualifier.",
+      ),
+    ],
+  )
+}
+
+///|
+fn find_rename_attr(attrs : Array[@elab.AttrView]) -> String? {
+  for a in attrs {
+    if a.name == "rename" || a.name.has_suffix(".rename") {
+      match a.args.as_str_lit() {
+        Some(s) => return Some(s)
+        None => {
+          let trimmed = a.args.raw.trim().to_owned()
+          if !trimmed.is_empty() {
+            return Some(trimmed)
+          }
+        }
+      }
+    }
+  }
+  None
+}
+
+///|
+/// Generates typed `@js.JsVal` field accessors, object builders, and a
+/// `@js.JsCodec` impl for a struct.
+#graft.decl_elab("js_object")
+pub fn elab_js_object(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  guard site is Attr(macro_alias~, target~, args~, span~, ..) else {
+    fail_elab(
+      "#@ffi.js_object only applies as an attribute on a struct declaration",
+      @elab.Span::empty(),
+    )
+  }
+  let label = attr_label(macro_alias, "js_object")
+  let sname = schema_name(macro_alias, "js_object")
+  guard target is Struct(decl) else {
+    fail_elab("\{label} only applies to structs", span)
+  }
+  let name = decl.name
+  let is_pub = decl.vis.is_pub()
+  let fields = decl.fields
+  if !decl.type_params.is_empty() {
+    fail_elab("\{label} does not support generic structs", span)
+  }
+  if fields.is_empty() {
+    fail_elab("\{label} requires at least one struct field", span)
+  }
+  let parsed = js_object_schema(sname).parse(args, target~) catch {
+    @elab.ElabFail::Failed(diag) =>
+      raise @elab.ElabFail::Failed(
+        @elab.Diag::error(
+          "\{label} on '\{name}': \{diag.message}",
+          span=diag.span,
+        ),
+      )
+    e => raise e
+  }
+
+  parsed.record_ide(ctx, target~)
+
+  let js_target = resolve_pkg_target(parsed.get_str("js_pkg"), "js")
+  let ffi_target = resolve_pkg_target(parsed.get_str("ffi_pkg"), "ffi")
+  let ty_id = raw_id(name)
+  let js_val = pkg_sym(js_target, "JsVal")
+  let js_codec = pkg_sym(js_target, "JsCodec")
+  let ffi_err = pkg_sym(ffi_target, "FfiError")
+  let ffi_null = pkg_sym(ffi_target, "NullPointer")
+  let ffi_mismatch = pkg_sym(ffi_target, "TypeMismatch")
+  let null_msg = @elab.Lit::str("expected JS object for \{name}")
+  let mismatch_msg = @elab.Lit::str("expected JS object for \{name}, got ")
+  let items : Array[@elab.Quote] = []
+  let set_stmts : Array[@elab.Quote] = []
+  let field_inits : Array[@elab.Quote] = []
+
+  for f in fields {
+    let fname = f.name
+    let f_id = raw_id(fname)
+    let f_ty = f.ty
+    let get_id = raw_id("get_\{fname}")
+    let set_id = raw_id("set_\{fname}")
+    let js_key = find_rename_attr(f.attrs).unwrap_or(fname)
+    let key_lit = @elab.Lit::str(js_key)
+
+    let h_get = item_head(
+      "Reads typed field `\{fname}` (`\{js_key}`) from a JS object.",
+      is_pub,
+    )
+    items.push(
+      @graft.quote! {
+        $(h_get)fn $ty_id::$get_id(obj : $js_val) -> $f_ty raise $ffi_err {
+          $js_codec::from_js(obj.get_prop($key_lit))
+        }
+      },
+    )
+
+    let h_set = item_head(
+      "Writes typed field `\{fname}` (`\{js_key}`) onto a JS object.",
+      is_pub,
+    )
+    items.push(
+      @graft.quote! {
+        $(h_set)fn $ty_id::$set_id(obj : $js_val, value : $f_ty) -> Unit {
+          obj.set_prop($key_lit, $js_codec::to_js(value))
+        }
+      },
+    )
+
+    set_stmts.push(
+      @graft.quote! { obj.set_prop($key_lit, $js_codec::to_js(self.$f_id)) },
+    )
+    field_inits.push(
+      @graft.quote! { $f_id: $js_codec::from_js(val.get_prop($key_lit)), },
+    )
+  }
+
+  let h_to = item_head("Converts `self` to a plain JS object.", is_pub)
+  items.push(
+    @graft.quote! {
+      $(h_to)fn $ty_id::to_js_object(self : $ty_id) -> $js_val {
+        let obj = $js_val::new_object()
+        $*(set_stmts, "\n")
+        obj
+      }
+    },
+  )
+
+  let h_from = item_head("Decodes `\{name}` from a plain JS object.", is_pub)
+  items.push(
+    @graft.quote! {
+      $(h_from)fn $ty_id::from_js_object(val : $js_val) -> $ty_id raise $ffi_err {
+        if val.is_nullish() {
+          raise $ffi_null($null_msg)
+        }
+        if !val.is_object() {
+          raise $ffi_mismatch($mismatch_msg + val.type_of())
+        }
+        {
+          $*(field_inits, "\n")
+        }
+      }
+    },
+  )
+
+  let h_impl = item_head("", is_pub)
+  items.push(
+    @graft.quote! {
+      $(h_impl)impl $js_codec for $ty_id with to_js(self) {
+        self.to_js_object()
+      }
+    },
+  )
+  items.push(
+    @graft.quote! {
+      $(h_impl)impl $js_codec for $ty_id with from_js(val) {
+        $ty_id::from_js_object(val)
+      }
+    },
+  )
+
+  let detail = "\{sname} \{name} (\{fields.length()} fields)"
+  @elab.DeclOut::items(@elab.Quote::items(items), detail~)
+}
+
+///|
+/// Cursor-time IDE hook for `#@ffi.js_object(...)`.
+#graft.ide_elab("js_object")
+pub fn ide_js_object(ctx : @elab.IdeCtx, site : @elab.IdeSite) -> @elab.IdeOut {
+  js_object_schema(schema_name(site.macro_alias, "js_object")).ide(ctx, site)
+}

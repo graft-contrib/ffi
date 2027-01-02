@@ -1,0 +1,169 @@
+///|
+#derive(Eq, Debug)
+#@ffi.js_object
+priv struct JsPoint {
+  x : Double
+  y : Double
+  label : String
+}
+
+///|
+fn expect_ffi_error(f : () -> Unit raise @ffi.FfiError) -> @ffi.FfiError? {
+  let mut err : @ffi.FfiError? = None
+  f() catch {
+    e => err = Some(e)
+  }
+  err
+}
+
+///|
+test "ffi/js: JsVal primitives, objects, arrays, and JSON" {
+  assert_true(@js.JsVal::null().is_null())
+  assert_true(@js.JsVal::null().is_nullish())
+  assert_eq(@js.JsVal::null().type_of(), "null")
+
+  assert_true(@js.JsVal::undefined().is_undefined())
+  assert_true(@js.JsVal::undefined().is_nullish())
+  assert_eq(@js.JsVal::undefined().type_of(), "undefined")
+
+  assert_eq(@js.JsVal::from_bool(true).as_bool(), Some(true))
+  assert_eq(@js.JsVal::from_i32(-42).as_i32(), Some(-42))
+  assert_eq(@js.JsVal::from_f64(3.5).as_i32(), None)
+  assert_eq(@js.JsVal::from_f64(3.5).as_f64(), Some(3.5))
+  assert_eq(@js.JsVal::from_string("graft").as_string(), Some("graft"))
+
+  let obj = @js.JsVal::new_object()
+  obj.set_prop("name", @js.JsVal::from_string("ffi"))
+  obj.set_prop("ver", @js.JsVal::from_i32(1))
+  assert_true(obj.has_prop("name"))
+  assert_eq(obj.has_prop("missing"), false)
+  assert_eq(obj.get_prop("name").as_string(), Some("ffi"))
+  assert_eq(obj.get_prop("ver").as_i32(), Some(1))
+
+  let arr = @js.JsVal::new_array()
+  arr.array_push(@js.JsVal::from_i32(10))
+  arr.array_push(@js.JsVal::from_i32(20))
+  assert_eq(arr.array_len(), 2)
+  assert_eq(arr.array_get(1).as_i32(), Some(20))
+  assert_true(arr.array_get(9).is_undefined())
+
+  let json_str = obj.to_json()
+  let parsed = @js.JsVal::from_json(json_str)
+  assert_eq(parsed.get_prop("name").as_string(), Some("ffi"))
+
+  assert_true(
+    expect_ffi_error(
+      fn() raise @ffi.FfiError { ignore(@js.JsVal::from_json("{invalid")) },
+    ) is Some(@ffi.InvalidData(_)),
+  )
+  assert_true(
+    expect_ffi_error(
+      fn() raise @ffi.FfiError {
+        ignore(
+          (@js.JsCodec::from_js(@js.JsVal::from_string("not-int")) : Int32),
+        )
+      },
+    ) is Some(@ffi.TypeMismatch(_)),
+  )
+}
+
+///|
+test "ffi/js: JsCodec built-in impls and #@ffi.js_object macro" {
+  let nums : Array[Int32] = [1, 2, 3]
+  let j_nums = @js.JsCodec::to_js(nums)
+  let back_nums : Array[Int32] = @js.JsCodec::from_js(j_nums)
+  assert_eq(back_nums, [1, 2, 3])
+
+  let opt_some : String? = Some("hi")
+  let opt_none : String? = None
+  let back_some : String? = @js.JsCodec::from_js(@js.JsCodec::to_js(opt_some))
+  let back_none : String? = @js.JsCodec::from_js(@js.JsCodec::to_js(opt_none))
+  assert_eq(back_some, Some("hi"))
+  assert_eq(back_none, None)
+
+  // #@ffi.js_object accessors and JsCodec impl
+  let pt : JsPoint = { x: 1.5, y: -2.25, label: "origin", }
+  let jpt = pt.to_js_object()
+  assert_eq(JsPoint::get_x(jpt), 1.5)
+  assert_eq(JsPoint::get_label(jpt), "origin")
+  JsPoint::set_label(jpt, "updated")
+  let decoded = JsPoint::from_js_object(jpt)
+  assert_eq(decoded, { x: 1.5, y: -2.25, label: "updated", })
+
+  let codec_js = @js.JsCodec::to_js(decoded)
+  let codec_back : JsPoint = @js.JsCodec::from_js(codec_js)
+  assert_eq(codec_back, decoded)
+
+  assert_true(
+    expect_ffi_error(
+      fn() raise @ffi.FfiError {
+        ignore(JsPoint::from_js_object(@js.JsVal::from_i32(42)))
+      },
+    ) is Some(@ffi.TypeMismatch(_)),
+  )
+}
+
+///|
+extern "js" fn js_make_foreign_counter(initial : Int32) -> @js.JsVal =
+  #| (initial) => ({
+  #|   count: initial | 0,
+  #|   add(delta) {
+  #|     this.count = (this.count + (delta | 0)) | 0;
+  #|     return this.count;
+  #|   },
+  #|   fail() {
+  #|     throw new Error("boom");
+  #|   },
+  #| })
+
+///|
+extern "js" fn js_is_plain_object(v : @js.JsVal) -> Bool =
+  #| (v) => v !== null && typeof v === "object" && Object.getPrototypeOf(v) === Object.prototype
+
+///|
+extern "js" fn js_read_foreign_count(h : @js.JsVal) -> Int32 =
+  #| (h) => h.count | 0
+
+///|
+test "ffi/js: extern interop, shallow_clone, and call_method" {
+  let counter = js_make_foreign_counter(10)
+  assert_true(js_is_plain_object(counter))
+  assert_eq(counter.get_prop("count").as_i32(), Some(10))
+
+  // call_method invokes JS method with proper `this` binding
+  let sum = counter.call_method("add", [@js.JsVal::from_i32(5)])
+  assert_eq(sum.as_i32(), Some(15))
+  assert_eq(js_read_foreign_count(counter), 15)
+
+  // shallow_clone clones plain objects and arrays without mutating the source
+  let orig = @js.JsVal::new_object()
+  assert_true(js_is_plain_object(orig))
+  orig.set_prop("style", @js.JsVal::from_string("pretty"))
+  let cloned = orig.shallow_clone()
+  assert_true(js_is_plain_object(cloned))
+  cloned.set_prop("style", @js.JsVal::from_string("compact"))
+  assert_eq(orig.get_prop("style").as_string(), Some("pretty"))
+  assert_eq(cloned.get_prop("style").as_string(), Some("compact"))
+
+  let arr = @js.JsVal::new_array()
+  arr.array_push(@js.JsVal::from_i32(1))
+  let arr_clone = arr.shallow_clone()
+  arr_clone.array_push(@js.JsVal::from_i32(2))
+  assert_eq(arr.array_len(), 1)
+  assert_eq(arr_clone.array_len(), 2)
+
+  // call_method raises TypeMismatch for missing/non-function methods
+  assert_true(
+    expect_ffi_error(
+      fn() raise @ffi.FfiError { ignore(counter.call_method("missing", [])) },
+    ) is Some(@ffi.TypeMismatch(_)),
+  )
+
+  // call_method raises InvalidData when the JS method throws
+  assert_eq(
+    expect_ffi_error(
+      fn() raise @ffi.FfiError { ignore(counter.call_method("fail", [])) },
+    ),
+    Some(@ffi.InvalidData("boom")),
+  )
+}

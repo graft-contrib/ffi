@@ -1,0 +1,11 @@
+import {
+  "graft-contrib/ffi",
+  "graft-contrib/ffi/c" @ffi_c,
+  "graft-contrib/repr",
+}
+
+pkgtype(kind: "library")
+
+supported_targets = "native"
+
+warnings = "-unused_error_type"

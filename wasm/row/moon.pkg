@@ -1,0 +1,11 @@
+import {
+  "graft-contrib/repr",
+} for "test"
+
+import {
+  "graft-contrib/repr",
+} for "wbtest"
+
+pkgtype(kind: "library")
+
+supported_targets = "wasm+wasm-gc"

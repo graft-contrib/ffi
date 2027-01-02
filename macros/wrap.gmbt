@@ -1,0 +1,590 @@
+///|
+fn is_wrap_config_key(key : String) -> Bool {
+  match key {
+    "target"
+    | "cstr"
+    | "keep"
+    | "out"
+    | "placeholder"
+    | "err"
+    | "allow_raw_bool"
+    | "ffi_pkg"
+    | "c_pkg"
+    | "keep_fn"
+    | "errno_fn" => true
+    _ => false
+  }
+}
+
+///|
+fn wrap_schema(name : String) -> @schema.AttrSchema {
+  @schema.AttrSchema::new(
+    name,
+    keys=[
+      @schema.AttrKeySpec::new(
+        "target",
+        Str,
+        required=true,
+        doc="Target foreign function symbol to wrap.",
+      ),
+      @schema.AttrKeySpec::new(
+        "cstr",
+        Str,
+        doc="Comma/pipe-separated parameters converted to NUL-checked CString.",
+      ),
+      @schema.AttrKeySpec::new(
+        "keep",
+        Str,
+        doc="Comma/pipe-separated parameters kept alive across the call.",
+      ),
+      @schema.AttrKeySpec::new(
+        "out",
+        Str,
+        doc="Output Ref parameter name appended to the foreign call.",
+      ),
+      @schema.AttrKeySpec::new(
+        "placeholder",
+        Str,
+        doc="Initial placeholder expression stored in the output Ref.",
+      ),
+      @schema.AttrKeySpec::new(
+        "err",
+        Enum(choices=["nonzero", "negative", "errno"]),
+        doc="Foreign error checking convention.",
+      ),
+      @schema.AttrKeySpec::new(
+        "allow_raw_bool",
+        Enum(choices=["true", "false"]),
+        doc="Allow Bool across an unprefixed C target.",
+      ),
+      @schema.AttrKeySpec::new(
+        "ffi_pkg",
+        Str,
+        doc="Override `@ffi` qualifier.",
+      ),
+      @schema.AttrKeySpec::new("c_pkg", Str, doc="Override `@c` qualifier."),
+      @schema.AttrKeySpec::new(
+        "keep_fn",
+        Str,
+        doc="Custom keep_alive function.",
+      ),
+      @schema.AttrKeySpec::new("errno_fn", Str, doc="Custom errno reader."),
+    ],
+  )
+}
+
+///|
+fn parse_sig_from_tokens(
+  ctx : @elab.DeclCtx,
+  label : String,
+  stmt : @elab.Syntax,
+) -> #(
+  params : Array[#(name : String, ty : @elab.Ty)],
+  ret_ty : @elab.Ty,
+) raise @elab.ElabFail {
+  guard !stmt.tokens.is_empty() else {
+    fail_elab(
+      "\{label} body must start with `(params) -> ReturnType`",
+      stmt.span,
+    )
+  }
+  guard stmt.tokens[0] is Group(delim=Paren, inner=param_tokens, ..) else {
+    fail_elab(
+      "\{label} body must start with `(params) -> ReturnType`",
+      stmt.span,
+    )
+  }
+  let params_stx = @elab.Syntax::from_tokens(
+    param_tokens,
+    kind=TokenList,
+    scope=stmt.scope,
+  )
+  let params : Array[#(name : String, ty : @elab.Ty)] = []
+  if !param_tokens.is_empty() {
+    for part in params_stx.split_top_level(",") {
+      if part.tokens.is_empty() {
+        continue
+      }
+      let colon_parts = part.split_top_level(":")
+      if colon_parts.length() != 2 {
+        fail_elab(
+          "\{label} invalid parameter '\{part.raw.trim().to_owned()}' (expected `name : Type`)",
+          part.span,
+        )
+      }
+      guard colon_parts[0].as_ident() is Some(pname) else {
+        fail_elab(
+          "\{label} invalid parameter '\{part.raw.trim().to_owned()}'",
+          colon_parts[0].span,
+        )
+      }
+      if colon_parts[1].tokens.is_empty() {
+        fail_elab(
+          "\{label} invalid parameter '\{part.raw.trim().to_owned()}'",
+          colon_parts[1].span,
+        )
+      }
+      let ty_stx = @elab.Syntax::from_tokens(
+        colon_parts[1].tokens,
+        kind=Type,
+        scope=stmt.scope,
+      )
+      let pty = ctx.query().resolve_type(ty_stx)
+      params.push(#(name = pname.name, ty = pty))
+    }
+  }
+
+  let rest_len = stmt.tokens.length() - 1
+  let ret_ty : @elab.Ty = if rest_len == 0 {
+    Prim(Unit)
+  } else {
+    let mut ret_start : Int32 = -1
+    match stmt.tokens[1] {
+      Token(text="->", ..) => ret_start = 2
+      Token(text="-", ..) =>
+        if stmt.tokens.length() > 2 {
+          match stmt.tokens[2] {
+            Token(text=">", ..) => ret_start = 3
+            _ => ()
+          }
+        }
+      _ => ()
+    }
+    if ret_start < 0 {
+      let rest_tokens : Array[@elab.TokenTree] = []
+      for i in 1..<stmt.tokens.length() {
+        rest_tokens.push(stmt.tokens[i])
+      }
+      let rest_stx = @elab.Syntax::from_tokens(
+        rest_tokens,
+        kind=Type,
+        scope=stmt.scope,
+      )
+      fail_elab(
+        "\{label} expected `-> ReturnType`, got '\{rest_stx.raw}'",
+        stmt.span,
+      )
+    }
+    if ret_start >= stmt.tokens.length() {
+      Prim(Unit)
+    } else {
+      let ret_tokens : Array[@elab.TokenTree] = []
+      for i in ret_start..<stmt.tokens.length() {
+        ret_tokens.push(stmt.tokens[i])
+      }
+      let ret_stx = @elab.Syntax::from_tokens(
+        ret_tokens,
+        kind=Type,
+        scope=stmt.scope,
+      )
+      ctx.query().resolve_type(ret_stx)
+    }
+  }
+  #(params~, ret_ty~)
+}
+
+///|
+fn parse_wrap_const_body(
+  ctx : @elab.DeclCtx,
+  label : String,
+  body_stx : @elab.Syntax,
+) -> #(
+  kv : Map[String, String],
+  params : Array[#(name : String, ty : @elab.Ty)],
+  ret_ty : @elab.Ty,
+) raise @elab.ElabFail {
+  let kv : Map[String, String] = Map([])
+  let mut sig_opt : #(
+    params : Array[#(name : String, ty : @elab.Ty)],
+    ret_ty : @elab.Ty,
+  )? = None
+  for stmt in body_stx.split_top_level(";") {
+    if stmt.tokens.is_empty() {
+      continue
+    }
+    if stmt.tokens[0] is Group(delim=Paren, ..) {
+      sig_opt = Some(parse_sig_from_tokens(ctx, label, stmt))
+      continue
+    }
+    let eq_parts = stmt.split_top_level("=")
+    if eq_parts.length() != 2 {
+      fail_elab(
+        "\{label} expected `key = \"value\";` or `(params) -> Ret`, got '\{stmt.raw.trim().to_owned()}'",
+        stmt.span,
+      )
+    }
+    let key = eq_parts[0].raw.trim().to_owned()
+    if !is_wrap_config_key(key) {
+      fail_elab("\{label} unknown option '\{key}'", eq_parts[0].span)
+    }
+    let val = eq_parts[1].as_str_lit().unwrap_or(
+      eq_parts[1].raw.trim().to_owned(),
+    )
+    kv[key] = val
+  }
+  guard sig_opt is Some(#(params~, ret_ty~)) else {
+    fail_elab(
+      "\{label} requires a signature `(params) -> ReturnType`",
+      body_stx.span,
+    )
+  }
+  #(kv~, params~, ret_ty~)
+}
+
+///|
+fn emit_wrap_code(
+  macro_alias : String,
+  label : String,
+  fn_name : String,
+  is_pub : Bool,
+  kv : Map[String, String],
+  params : Array[#(name : String, ty : @elab.Ty)],
+  ret_ty : @elab.Ty,
+  span : @elab.Span,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let alias_ = macro_alias_or_default(macro_alias)
+  guard kv.get("target") is Some(target_fn) && !target_fn.is_empty() else {
+    fail_elab("\{label} on '\{fn_name}' requires target=\"<extern_fn>\"", span)
+  }
+  if is_variadic_libc_symbol(target_fn) {
+    fail_elab(
+      "[F001] \{label} on '\{fn_name}' cannot bind variadic libc symbol '\{target_fn}' directly (ARM64 ABI UB); wrap in a fixed-arity C helper in stub.c",
+      span,
+    )
+  }
+
+  let out_opt = kv.get("out")
+  let placeholder_opt = kv.get("placeholder")
+  if ty_is_nullable(ret_ty) {
+    fail_elab(
+      "[F002] \{label} on '\{fn_name}' forbids nullable C-ABI return/out type '\{ret_ty.to_source()}' (NULL SIGSEGV); return a non-nullable handle/value with an explicit sentinel or status code",
+      span,
+    )
+  }
+  let allow_raw_bool = kv.get("allow_raw_bool").unwrap_or("false") == "true"
+  if !allow_raw_bool && !has_safe_bool_wrapper_prefix(target_fn) {
+    let mut uses_bool = ty_contains_bool(ret_ty)
+    for p in params {
+      if ty_contains_bool(p.ty) {
+        uses_bool = true
+      }
+    }
+    if uses_bool {
+      fail_elab(
+        "[F003] \{label} on '\{fn_name}' uses Bool with unprefixed C target '\{target_fn}' (4-byte int32_t vs 1-byte C99 _Bool); use an mbt_* C wrapper or set allow_raw_bool=\"true\"",
+        span,
+      )
+    }
+  }
+
+  let cstr_names : Map[String, Bool] = Map([])
+  if kv.get("cstr") is Some(cs) {
+    for n in split_name_list(cs) {
+      cstr_names[n] = true
+    }
+  }
+  let keep_names : Map[String, Bool] = Map([])
+  if kv.get("keep") is Some(ks) {
+    for n in split_name_list(ks) {
+      keep_names[n] = true
+    }
+  }
+  let param_types : Map[String, @elab.Ty] = Map([])
+  for p in params {
+    param_types[p.name] = p.ty
+  }
+  for kv_c in cstr_names {
+    match param_types.get(kv_c.0) {
+      None =>
+        fail_elab(
+          "\{label} on '\{fn_name}': cstr parameter '\{kv_c.0}' not found in signature",
+          span,
+        )
+      Some(pty) =>
+        if !ty_is_string(pty) && !ty_is_bytes(pty) {
+          fail_elab(
+            "\{label} on '\{fn_name}': cstr parameter '\{kv_c.0}' must have type String or Bytes, got '\{pty.to_source()}'",
+            span,
+          )
+        }
+    }
+  }
+  for kv_k in keep_names {
+    if !param_types.contains(kv_k.0) {
+      fail_elab(
+        "\{label} on '\{fn_name}': keep parameter '\{kv_k.0}' not found in signature",
+        span,
+      )
+    }
+  }
+
+  if out_opt is Some(oname) {
+    if !is_valid_ident(oname) {
+      fail_elab(
+        "\{label} on '\{fn_name}': invalid out parameter identifier '\{oname}'",
+        span,
+      )
+    }
+    if placeholder_opt is None {
+      fail_elab(
+        "\{label} on '\{fn_name}': `out` requires `placeholder=\"...\"`",
+        span,
+      )
+    }
+  }
+  let err_mode = kv.get("err").unwrap_or("")
+  if !err_mode.is_empty() &&
+    err_mode != "nonzero" &&
+    err_mode != "negative" &&
+    err_mode != "errno" {
+    fail_elab(
+      "\{label} on '\{fn_name}': unsupported err mode '\{err_mode}' (expected nonzero, negative, or errno)",
+      span,
+    )
+  }
+  if !err_mode.is_empty() &&
+    out_opt is None &&
+    !ty_is_int32(ret_ty) &&
+    !ty_is_unit(ret_ty) {
+    fail_elab(
+      "\{label} on '\{fn_name}': err=\"\{err_mode}\" without `out` requires return type `Int32` or `Unit`, got '\{ret_ty.to_source()}'",
+      span,
+    )
+  }
+
+  let ffi_target = resolve_pkg_target(kv.get("ffi_pkg"), "ffi")
+  let c_target = resolve_pkg_target(kv.get("c_pkg"), "c")
+  let keep_fn_opt = kv.get("keep_fn")
+  let errno_fn_opt = kv.get("errno_fn")
+  let can_raise = !cstr_names.is_empty() || !err_mode.is_empty()
+
+  let fn_id = raw_id(fn_name)
+  let target_stx = expr_stx(target_fn, span)
+  let ffi_err = pkg_sym(ffi_target, "FfiError")
+  let ffi_cstr = pkg_sym(ffi_target, "CString")
+  let ffi_os_err = pkg_sym(ffi_target, "OsError")
+  let c_keep_bytes = pkg_sym(c_target, "keep_alive_bytes")
+  let raise_q = raise_clause(can_raise, ffi_err)
+
+  let param_qs : Array[@elab.Quote] = []
+  let body_stmts : Array[@elab.Quote] = []
+  let call_arg_ids : Array[@elab.Ident] = []
+
+  for p in params {
+    let #(name = pname, ty = pty) = p
+    param_qs.push(typed_param(pname, pty))
+    let p_id = raw_id(pname)
+    if cstr_names.contains(pname) {
+      let c_id = raw_id("__cstr_\{pname}")
+      let cbytes_id = raw_id("__cstr_\{pname}_bytes")
+      let ctor_id = raw_id(
+        if ty_is_bytes(pty) { "from_bytes" } else { "from_string" },
+      )
+      body_stmts.push(
+        @graft.quote! {
+          let $c_id = $ffi_cstr::$ctor_id($p_id)
+          let $cbytes_id = $c_id.as_bytes()
+          defer $c_keep_bytes($cbytes_id)
+        },
+      )
+      call_arg_ids.push(cbytes_id)
+    } else {
+      if keep_names.contains(pname) {
+        if ty_is_bytes(pty) {
+          body_stmts.push(@graft.quote! { defer $c_keep_bytes($p_id) })
+        } else if ty_is_fixed_bytes(pty) {
+          let keep_fixed = pkg_sym(c_target, "keep_alive_fixed_bytes")
+          body_stmts.push(@graft.quote! { defer $keep_fixed($p_id) })
+        } else if ty_is_string(pty) {
+          let keep_str = pkg_sym(c_target, "keep_alive_string")
+          body_stmts.push(@graft.quote! { defer $keep_str($p_id) })
+        } else {
+          match keep_fn_opt {
+            Some(kfn) => {
+              let kfn_stx = expr_stx(kfn, span)
+              body_stmts.push(@graft.quote! { defer $kfn_stx($p_id) })
+            }
+            None => {
+              let keep_any = pkg_sym(c_target, "keep_alive")
+              body_stmts.push(@graft.quote! { defer $keep_any($p_id) })
+            }
+          }
+        }
+      }
+      call_arg_ids.push(p_id)
+    }
+  }
+
+  let mut out_var_id : @elab.Ident? = None
+  if out_opt is Some(oname) {
+    let ov_id = raw_id("__out_\{oname}")
+    let ph_stx = expr_stx(placeholder_opt.unwrap(), span)
+    body_stmts.push(@graft.quote! { let $ov_id : Ref[$ret_ty] = Ref($ph_stx) })
+    call_arg_ids.push(ov_id)
+    out_var_id = Some(ov_id)
+  }
+
+  if !err_mode.is_empty() {
+    body_stmts.push(
+      @graft.quote! { let __status = $target_stx($*(call_arg_ids, ", ")) },
+    )
+    if err_mode == "nonzero" {
+      body_stmts.push(
+        @graft.quote! {
+          if __status != 0 {
+            raise $ffi_os_err(__status)
+          }
+        },
+      )
+    } else if err_mode == "negative" {
+      body_stmts.push(
+        @graft.quote! {
+          if __status < 0 {
+            raise $ffi_os_err(__status)
+          }
+        },
+      )
+    } else {
+      match errno_fn_opt {
+        Some(efn) => {
+          let efn_stx = expr_stx(efn, span)
+          body_stmts.push(
+            @graft.quote! {
+              if __status < 0 {
+                raise $ffi_os_err($efn_stx())
+              }
+            },
+          )
+        }
+        None => {
+          let read_errno = pkg_sym(c_target, "read_errno")
+          body_stmts.push(
+            @graft.quote! {
+              if __status < 0 {
+                raise $ffi_os_err($read_errno())
+              }
+            },
+          )
+        }
+      }
+    }
+    match out_var_id {
+      Some(ov_id) => body_stmts.push(@graft.quote! { $ov_id.val })
+      None =>
+        if !ty_is_unit(ret_ty) {
+          body_stmts.push(@graft.quote! { __status })
+        }
+    }
+  } else {
+    match out_var_id {
+      Some(ov_id) =>
+        body_stmts.push(
+          @graft.quote! {
+            ignore($target_stx($*(call_arg_ids, ", ")))
+            $ov_id.val
+          },
+        )
+      None =>
+        body_stmts.push(@graft.quote! { $target_stx($*(call_arg_ids, ", ")) })
+    }
+  }
+
+  let h_fn = item_head("Safe FFI wrapper around `\{target_fn}`.", is_pub)
+  let item = @graft.quote! {
+    $(h_fn)fn $fn_id($*(param_qs, ", ")) -> $ret_ty$raise_q {
+      $*(body_stmts, "\n")
+    }
+  }
+  let detail = "\{alias_}.wrap \{fn_name} -> \{target_fn}"
+  @elab.DeclOut::items(item, detail~)
+}
+
+///|
+/// Generates a safe wrapper around an `extern "c"` binding via
+/// `const safe_fn = @ffi.wrap! { target = "raw_fn"; ...; (x : T) -> R }`
+/// or `#@ffi.wrap(target="raw_fn", ...)` on a `fn` signature,
+/// enforcing `F001`/`F002`/`F003` C-ABI checks at compile time.
+#graft.decl_elab("wrap")
+pub fn elab_wrap(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  match site {
+    ConstExpr(macro_alias~, const_name~, is_pub~, raw_body~, span~, ..) => {
+      let label = expr_label(macro_alias, "wrap")
+      if const_name.is_empty() {
+        fail_elab(
+          "\{label} must be bound via `const fn_name = \{label} { ... }`",
+          span,
+        )
+      }
+      let body_stx = @elab.Syntax::from_raw(raw_body, kind=TokenList, span~)
+      let #(kv~, params~, ret_ty~) = parse_wrap_const_body(ctx, label, body_stx)
+      emit_wrap_code(
+        macro_alias,
+        label,
+        const_name,
+        is_pub,
+        kv,
+        params,
+        ret_ty,
+        span,
+      )
+    }
+    Attr(macro_alias~, target~, args~, span~, ..) => {
+      let label = attr_label(macro_alias, "wrap")
+      let sname = schema_name(macro_alias, "wrap")
+      guard target is Fn(sig) else {
+        fail_elab("\{label} only applies to function declarations", span)
+      }
+      let parsed = wrap_schema(sname).parse(args, target~) catch {
+        @elab.ElabFail::Failed(diag) =>
+          raise @elab.ElabFail::Failed(
+            @elab.Diag::error(
+              "\{label} on '\{sig.name}': \{diag.message}",
+              span=diag.span,
+            ),
+          )
+        e => raise e
+      }
+      parsed.record_ide(ctx, target~)
+      let kv : Map[String, String] = Map([])
+      for key in [
+        "target",
+        "cstr",
+        "keep",
+        "out",
+        "placeholder",
+        "err",
+        "allow_raw_bool",
+        "ffi_pkg",
+        "c_pkg",
+        "keep_fn",
+        "errno_fn",
+      ] {
+        if parsed.get_str(key) is Some(v) {
+          kv[key] = v
+        }
+      }
+      let params : Array[#(name : String, ty : @elab.Ty)] = []
+      for p in sig.params {
+        params.push(#(name = p.name, ty = p.ty))
+      }
+      emit_wrap_code(
+        macro_alias,
+        label,
+        sig.name,
+        sig.vis.is_pub(),
+        kv,
+        params,
+        sig.ret_ty,
+        span,
+      )
+    }
+    ConstTag(macro_alias~, span~, ..) | ItemMacro(macro_alias~, span~, ..) =>
+      fail_elab(
+        "\{expr_label(macro_alias, "wrap")} does not support tagged-string or item-macro syntax; use `{ ... }`",
+        span,
+      )
+  }
+}

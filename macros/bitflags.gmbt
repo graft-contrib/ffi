@@ -1,0 +1,662 @@
+///|
+fn parse_uint64_lit(raw : String) -> UInt64? {
+  let s = raw.trim().to_owned()
+  if s.is_empty() {
+    return None
+  }
+  let mut clean = s
+  if clean.has_suffix("UL") || clean.has_suffix("ul") {
+    clean = clean.clamped_view(start=0, end=clean.length() - 2).to_owned()
+  } else if clean.has_suffix("U") ||
+    clean.has_suffix("u") ||
+    clean.has_suffix("L") {
+    clean = clean.clamped_view(start=0, end=clean.length() - 1).to_owned()
+  }
+  let #(base~, start_idx~) : #(
+    base : UInt64,
+    start_idx : Int32,
+  ) = if clean.has_prefix("0x") || clean.has_prefix("0X") {
+    #(base = 16UL, start_idx = 2)
+  } else if clean.has_prefix("0b") || clean.has_prefix("0B") {
+    #(base = 2UL, start_idx = 2)
+  } else {
+    #(base = 10UL, start_idx = 0)
+  }
+  if start_idx >= clean.length() {
+    return None
+  }
+  let mut acc : UInt64 = 0UL
+  let mut saw_digit = false
+  for i in start_idx..<clean.length() {
+    let cu = clean.code_unit_at(i).to_int()
+    if cu == 0x5F {
+      continue
+    }
+    let d : UInt64 = if cu >= 0x30 && cu <= 0x39 {
+      (cu - 0x30).to_uint64()
+    } else if cu >= 0x41 && cu <= 0x46 {
+      (cu - 0x41 + 10).to_uint64()
+    } else if cu >= 0x61 && cu <= 0x66 {
+      (cu - 0x61 + 10).to_uint64()
+    } else {
+      return None
+    }
+    if d >= base {
+      return None
+    }
+    let max_u64 = 0xFFFF_FFFF_FFFF_FFFFUL
+    if acc > (max_u64 - d) / base {
+      return None
+    }
+    acc = acc * base + d
+    saw_digit = true
+  }
+  if saw_digit {
+    Some(acc)
+  } else {
+    None
+  }
+}
+
+///|
+fn parse_uint64_term(term_stx : @elab.Syntax) -> UInt64? {
+  let shift_parts = term_stx.split_top_level("<<")
+  if shift_parts.length() == 2 {
+    guard parse_uint64_term(shift_parts[0]) is Some(lhs) else { return None }
+    guard parse_uint64_term(shift_parts[1]) is Some(rhs) else { return None }
+    if rhs >= 64UL {
+      return None
+    }
+    let shifted = lhs << rhs.to_int()
+    if (shifted >> rhs.to_int()) != lhs {
+      return None
+    }
+    return Some(shifted)
+  }
+  if shift_parts.length() != 1 {
+    return None
+  }
+  parse_uint64_lit(term_stx.raw)
+}
+
+///|
+fn parse_flag_expr(
+  val_stx : @elab.Syntax,
+  defined : Map[String, UInt64],
+) -> UInt64? {
+  let parts = val_stx.split_top_level("|")
+  if parts.is_empty() {
+    return None
+  }
+  let mut acc : UInt64 = 0UL
+  for part in parts {
+    let trimmed = part.raw.trim().to_owned()
+    if trimmed.is_empty() {
+      return None
+    }
+    let val = match part.as_ident() {
+      Some(id) =>
+        match defined.get(id.name) {
+          Some(v) => v
+          None => return None
+        }
+      None =>
+        match defined.get(trimmed) {
+          Some(v) => v
+          None =>
+            match parse_uint64_term(part) {
+              Some(v) => v
+              None => return None
+            }
+        }
+    }
+    acc = acc | val
+  }
+  Some(acc)
+}
+
+///|
+fn carrier_spec(name : String) -> #(
+  carrier_ty : String,
+  lit_sfx : String,
+  width : Int32,
+  max_mask : UInt64,
+)? {
+  match name.trim().to_owned() {
+    "" | "u32" | "UInt32" | "UInt" =>
+      Some(
+        #(
+          carrier_ty = "UInt32",
+          lit_sfx = "U",
+          width = 32,
+          max_mask = 0xFFFF_FFFFUL,
+        ),
+      )
+    "u64" | "UInt64" =>
+      Some(
+        #(
+          carrier_ty = "UInt64",
+          lit_sfx = "UL",
+          width = 64,
+          max_mask = 0xFFFF_FFFF_FFFF_FFFFUL,
+        ),
+      )
+    _ => None
+  }
+}
+
+///|
+fn ty_matches_carrier(ty : @elab.Ty, carrier_ty : String) -> Bool {
+  match carrier_ty {
+    "UInt32" => ty_is_uint32(ty)
+    "UInt64" => ty_is_uint64(ty)
+    _ => false
+  }
+}
+
+///|
+fn carrier_lit(v : UInt64, is_u64 : Bool) -> @elab.Lit {
+  if is_u64 {
+    @elab.Lit::uint64(v)
+  } else {
+    @elab.Lit::uint(v.to_uint())
+  }
+}
+
+///|
+fn collect_body_assignments(body_stx : @elab.Syntax) -> Array[@elab.Syntax] {
+  let out : Array[@elab.Syntax] = []
+  for stmt in body_stx.split_top_level(";") {
+    for part in stmt.split_top_level(",") {
+      if !part.raw.trim().is_empty() {
+        out.push(part)
+      }
+    }
+  }
+  out
+}
+
+///|
+fn emit_bitflags_code(
+  spec : #(
+    macro_alias : String,
+    type_name : String,
+    is_pub : Bool,
+    emit_struct : Bool,
+    field_name : String,
+    carrier_ty : String,
+    lit_sfx : String,
+    entries : Array[#(name : String, value : UInt64)],
+  ),
+) -> @elab.DeclOut {
+  let #(
+    macro_alias~,
+    type_name~,
+    is_pub~,
+    emit_struct~,
+    field_name~,
+    carrier_ty~,
+    lit_sfx~,
+    entries~,
+  ) = spec
+  let is_u64 = carrier_ty == "UInt64"
+  let mut all_bits : UInt64 = 0UL
+  for e in entries {
+    all_bits = all_bits | e.value
+  }
+  let ty_id = raw_id(type_name)
+  let fld_id = raw_id(field_name)
+  let carrier_id = raw_id(carrier_ty)
+  let zero_lit = carrier_lit(0UL, is_u64)
+  let all_lit = carrier_lit(all_bits, is_u64)
+  let items : Array[@elab.Quote] = []
+
+  if emit_struct {
+    let attrs = item_attrs(
+      "Nominal value-type bitflags carrier `\{type_name}`.",
+      is_pub,
+    )
+    let vis = priv_prefix(is_pub)
+    items.push(
+      @graft.quote! {
+        $(attrs)#valtype
+        #derive(Eq, Hash, Debug)
+        $(vis)struct $ty_id {
+          $fld_id : $carrier_id
+        }
+      },
+    )
+  }
+
+  let h_empty = item_head(
+    "Returns an empty `\{type_name}` bitmask (`0`).",
+    is_pub,
+    inline_attr=true,
+  )
+  items.push(
+    @graft.quote! {
+      $(h_empty)fn $ty_id::empty() -> $ty_id {
+        { $fld_id: $zero_lit }
+      }
+    },
+  )
+
+  let h_all = item_head(
+    "Returns a `\{type_name}` mask with all defined flags set.",
+    is_pub,
+    inline_attr=true,
+  )
+  items.push(
+    @graft.quote! {
+      $(h_all)fn $ty_id::all() -> $ty_id {
+        { $fld_id: $all_lit }
+      }
+    },
+  )
+
+  let h_from_raw = item_head(
+    "Wraps raw bit representation into `\{type_name}`.",
+    is_pub,
+    inline_attr=true,
+  )
+  items.push(
+    @graft.quote! {
+      $(h_from_raw)fn $ty_id::from_raw(raw : $carrier_id) -> $ty_id {
+        { $fld_id: raw }
+      }
+    },
+  )
+
+  let h_trunc = item_head(
+    "Wraps raw bit representation into `\{type_name}`, clearing undefined bits.",
+    is_pub,
+    inline_attr=true,
+  )
+  items.push(
+    @graft.quote! {
+      $(h_trunc)fn $ty_id::from_bits_truncate(raw : $carrier_id) -> $ty_id {
+        { $fld_id: raw & $all_lit }
+      }
+    },
+  )
+
+  let h_raw = item_head(
+    "Returns the raw integer bitmask of `self`.",
+    is_pub,
+    inline_attr=true,
+  )
+  items.push(
+    @graft.quote! {
+      $(h_raw)fn $ty_id::raw(self : $ty_id) -> $carrier_id {
+        self.$fld_id
+      }
+    },
+  )
+
+  let h_is_empty = item_head(
+    "Returns `true` if no bits are set.",
+    is_pub,
+    inline_attr=true,
+  )
+  items.push(
+    @graft.quote! {
+      $(h_is_empty)fn $ty_id::is_empty(self : $ty_id) -> Bool {
+        self.$fld_id == $zero_lit
+      }
+    },
+  )
+
+  let h_contains = item_head(
+    "Returns `true` if every bit in `other` is set in `self`.",
+    is_pub,
+    inline_attr=true,
+  )
+  items.push(
+    @graft.quote! {
+      $(h_contains)fn $ty_id::contains(self : $ty_id, other : $ty_id) -> Bool {
+        (self.$fld_id & other.$fld_id) == other.$fld_id
+      }
+    },
+  )
+
+  let h_inter = item_head(
+    "Returns `true` if `self` and `other` share at least one set bit.",
+    is_pub,
+    inline_attr=true,
+  )
+  items.push(
+    @graft.quote! {
+      $(h_inter)fn $ty_id::intersects(self : $ty_id, other : $ty_id) -> Bool {
+        (self.$fld_id & other.$fld_id) != $zero_lit
+      }
+    },
+  )
+
+  let h_union = item_head(
+    "Returns the bitwise OR (union) of `self` and `other`.",
+    is_pub,
+    inline_attr=true,
+  )
+  items.push(
+    @graft.quote! {
+      $(h_union)fn $ty_id::union(self : $ty_id, other : $ty_id) -> $ty_id {
+        { $fld_id: self.$fld_id | other.$fld_id }
+      }
+    },
+  )
+
+  let h_intersect = item_head(
+    "Returns the bitwise AND (intersection) of `self` and `other`.",
+    is_pub,
+    inline_attr=true,
+  )
+  items.push(
+    @graft.quote! {
+      $(h_intersect)fn $ty_id::intersection(self : $ty_id, other : $ty_id) -> $ty_id {
+        { $fld_id: self.$fld_id & other.$fld_id }
+      }
+    },
+  )
+
+  let h_diff = item_head(
+    "Returns `self` with all bits from `other` cleared.",
+    is_pub,
+    inline_attr=true,
+  )
+  items.push(
+    @graft.quote! {
+      $(h_diff)fn $ty_id::difference(self : $ty_id, other : $ty_id) -> $ty_id {
+        { $fld_id: self.$fld_id & other.$fld_id.lnot() }
+      }
+    },
+  )
+
+  for entry in entries {
+    let #(name = raw_name, value = bit_val) = entry
+    let snake = to_snake_case(raw_name)
+    let snake_id = raw_id(snake)
+    let is_snake_id = raw_id("is_\{snake}")
+    let bit_lit = carrier_lit(bit_val, is_u64)
+    let lit_doc = "\{bit_val}\{lit_sfx}"
+
+    let h_flag = item_head(
+      "Bitflag constant `\{raw_name}` (`\{lit_doc}`).",
+      is_pub,
+      inline_attr=true,
+    )
+    items.push(
+      @graft.quote! {
+        $(h_flag)fn $ty_id::$snake_id() -> $ty_id {
+          { $fld_id: $bit_lit }
+        }
+      },
+    )
+
+    let h_has = item_head(
+      "Returns `true` if flag `\{raw_name}` is set.",
+      is_pub,
+      inline_attr=true,
+    )
+    items.push(
+      @graft.quote! {
+        $(h_has)fn $ty_id::$is_snake_id(self : $ty_id) -> Bool {
+          (self.$fld_id & $bit_lit) == $bit_lit
+        }
+      },
+    )
+  }
+
+  let alias_ = macro_alias_or_default(macro_alias)
+  let detail = "\{alias_}.bitflags \{type_name} (\{entries.length()} flags, \{carrier_ty})"
+  @elab.DeclOut::items(@elab.Quote::items(items), detail~)
+}
+
+///|
+fn elab_bitflags_attr(
+  macro_alias : String,
+  target : @elab.DeclView,
+  args : @elab.Syntax,
+  span : @elab.Span,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let label = attr_label(macro_alias, "bitflags")
+  guard target is Struct(decl) else {
+    fail_elab("\{label} only applies to structs", span)
+  }
+  let type_name = decl.name
+  let fields = decl.fields
+  if !decl.type_params.is_empty() {
+    fail_elab("\{label} does not support generic structs", span)
+  }
+  guard fields.length() == 1 else {
+    fail_elab(
+      "\{label} on struct '\{type_name}' requires exactly 1 integer field",
+      span,
+    )
+  }
+  let mut carrier_key = "u32"
+  let mut carrier_span = span
+  let mut saw_pos = false
+  let kv_list : Array[#(
+    key : String,
+    key_span : @elab.Span,
+    val_stx : @elab.Syntax,
+  )] = []
+  for part in args.split_top_level(",") {
+    if part.raw.trim().is_empty() {
+      continue
+    }
+    let eq_parts = part.split_top_level("=")
+    if eq_parts.length() == 1 {
+      if !saw_pos {
+        carrier_key = part.as_str_lit().unwrap_or(part.raw.trim().to_owned())
+        carrier_span = part.span
+        saw_pos = true
+      } else {
+        fail_elab(
+          "\{label} unexpected positional argument '\{part.raw.trim().to_owned()}'",
+          part.span,
+        )
+      }
+    } else if eq_parts.length() == 2 {
+      let key_stx = eq_parts[0]
+      let val_stx = eq_parts[1]
+      let key = key_stx.raw.trim().to_owned()
+      if key == "repr" && !saw_pos {
+        carrier_key = val_stx.as_str_lit().unwrap_or(
+          val_stx.raw.trim().to_owned(),
+        )
+        carrier_span = val_stx.span
+      }
+      kv_list.push(#(key~, key_span = key_stx.span, val_stx~))
+    } else {
+      fail_elab(
+        "\{label} expected `NAME = VALUE`, got '\{part.raw.trim().to_owned()}'",
+        part.span,
+      )
+    }
+  }
+  guard carrier_spec(carrier_key) is Some(
+    #(carrier_ty~, lit_sfx~, max_mask~, ..)
+  ) else {
+    fail_elab(
+      "\{label} unsupported carrier '\{carrier_key}' (expected u32 or u64)",
+      carrier_span,
+    )
+  }
+  let field_name = fields[0].name
+  if !ty_matches_carrier(fields[0].ty, carrier_ty) {
+    fail_elab(
+      "\{label} on struct '\{type_name}': field '\{field_name}' has type '\{fields[0].ty.to_source()}', expected carrier type '\{carrier_ty}'",
+      carrier_span,
+    )
+  }
+  let entries : Array[#(name : String, value : UInt64)] = []
+  let seen : Map[String, Bool] = Map([])
+  let defined : Map[String, UInt64] = Map([])
+  for item in kv_list {
+    if item.key == "repr" {
+      continue
+    }
+    if !is_valid_ident(item.key) {
+      fail_elab("\{label} invalid flag name '\{item.key}'", item.key_span)
+    }
+    let snake = to_snake_case(item.key)
+    if seen.contains(snake) {
+      fail_elab("\{label} duplicate flag '\{item.key}'", item.key_span)
+    }
+    let val_eval = match item.val_stx.as_str_lit() {
+      Some(s) => @elab.Syntax::from_raw(s, kind=Expr, span=item.val_stx.span)
+      None => item.val_stx
+    }
+    guard parse_flag_expr(val_eval, defined) is Some(v) && v <= max_mask else {
+      fail_elab(
+        "\{label} invalid bit value '\{item.val_stx.raw.trim().to_owned()}' for '\{item.key}'",
+        item.val_stx.span,
+      )
+    }
+    seen[snake] = true
+    defined[item.key] = v
+    entries.push(#(name = item.key, value = v))
+  }
+  if entries.is_empty() {
+    fail_elab(
+      "\{label} on struct requires flag definitions (e.g. READ=1, WRITE=2)",
+      span,
+    )
+  }
+  emit_bitflags_code(
+    #(
+      macro_alias~,
+      type_name~,
+      is_pub = decl.vis.is_pub(),
+      emit_struct = false,
+      field_name~,
+      carrier_ty~,
+      lit_sfx~,
+      entries~,
+    ),
+  )
+}
+
+///|
+fn elab_bitflags_const(
+  macro_alias : String,
+  const_name : String,
+  is_pub : Bool,
+  raw_body : String,
+  span : @elab.Span,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let label = expr_label(macro_alias, "bitflags")
+  if const_name.is_empty() {
+    fail_elab(
+      "\{label} must be bound via `const TypeName = \{label} { ... }`",
+      span,
+    )
+  }
+  let body_stx = @elab.Syntax::from_raw(raw_body, kind=TokenList, span~)
+  let assignments = collect_body_assignments(body_stx)
+  let mut carrier_key = "u32"
+  let mut carrier_span = span
+  let parsed_pairs : Array[#(
+    fname : String,
+    key_span : @elab.Span,
+    val_stx : @elab.Syntax,
+  )] = []
+  for part in assignments {
+    let eq_parts = part.split_top_level("=")
+    if eq_parts.length() != 2 {
+      fail_elab(
+        "\{label} expected `NAME = VALUE`, got '\{part.raw.trim().to_owned()}'",
+        part.span,
+      )
+    }
+    let key_stx = eq_parts[0]
+    let val_stx = eq_parts[1]
+    let fname = key_stx.raw.trim().to_owned()
+    if fname == "repr" {
+      carrier_key = val_stx.as_str_lit().unwrap_or(
+        val_stx.raw.trim().to_owned(),
+      )
+      carrier_span = val_stx.span
+    } else {
+      parsed_pairs.push(#(fname~, key_span = key_stx.span, val_stx~))
+    }
+  }
+  guard carrier_spec(carrier_key) is Some(
+    #(carrier_ty~, lit_sfx~, max_mask~, ..)
+  ) else {
+    fail_elab(
+      "\{label} unsupported carrier '\{carrier_key}' (expected u32 or u64)",
+      carrier_span,
+    )
+  }
+  let entries : Array[#(name : String, value : UInt64)] = []
+  let seen : Map[String, Bool] = Map([])
+  let defined : Map[String, UInt64] = Map([])
+  for pair in parsed_pairs {
+    if !is_valid_ident(pair.fname) {
+      fail_elab(
+        "\{label} invalid flag identifier '\{pair.fname}'",
+        pair.key_span,
+      )
+    }
+    let snake = to_snake_case(pair.fname)
+    if seen.contains(snake) {
+      fail_elab("\{label} duplicate flag '\{pair.fname}'", pair.key_span)
+    }
+    guard parse_flag_expr(pair.val_stx, defined) is Some(v) else {
+      fail_elab(
+        "\{label} invalid bit value '\{pair.val_stx.raw.trim().to_owned()}' for flag '\{pair.fname}'",
+        pair.val_stx.span,
+      )
+    }
+    if v > max_mask {
+      fail_elab(
+        "\{label} value \{v} for '\{pair.fname}' exceeds carrier width",
+        pair.val_stx.span,
+      )
+    }
+    seen[snake] = true
+    defined[pair.fname] = v
+    entries.push(#(name = pair.fname, value = v))
+  }
+  if entries.is_empty() {
+    fail_elab("\{label} requires at least one flag entry", span)
+  }
+  emit_bitflags_code(
+    #(
+      macro_alias~,
+      type_name = const_name,
+      is_pub~,
+      emit_struct = true,
+      field_name = "bits",
+      carrier_ty~,
+      lit_sfx~,
+      entries~,
+    ),
+  )
+}
+
+///|
+/// Generates bitflags methods on an existing 1-field `UInt32`/`UInt64` struct
+/// (`#@ffi.bitflags(u32, READ=0x01, WRITE=0x02)`) or generates a `#valtype`
+/// bitflags struct and bitmask methods from
+/// `const Flags = @ffi.bitflags! { repr = u32; READ = 0x01; ... }`.
+#graft.decl_elab("bitflags")
+pub fn elab_bitflags(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  ignore(ctx)
+  match site {
+    Attr(macro_alias~, target~, args~, span~, ..) =>
+      elab_bitflags_attr(macro_alias, target, args, span)
+    ConstExpr(macro_alias~, const_name~, is_pub~, raw_body~, span~, ..) =>
+      elab_bitflags_const(macro_alias, const_name, is_pub, raw_body, span)
+    ConstTag(macro_alias~, span~, ..) | ItemMacro(macro_alias~, span~, ..) =>
+      fail_elab(
+        "\{expr_label(macro_alias, "bitflags")} does not support tagged-string or item-macro syntax; use `const Name = ... { ... }` or `#@\{macro_alias_or_default(macro_alias)}.bitflags(...)`",
+        span,
+      )
+  }
+}

@@ -1,0 +1,199 @@
+///|
+let close_log : Ref[Array[UInt64]] = Ref([])
+
+///|
+fn mock_close_handle(raw : UInt64) -> Unit {
+  close_log.val.push(raw)
+}
+
+///|
+fn mock_is_null(raw : UInt64) -> Bool {
+  @c.is_null(raw)
+}
+
+///|
+#@ffi.handle(
+  close="mock_close_handle",
+  field="raw",
+  is_null="mock_is_null",
+  checked="true",
+)
+priv struct MockNativeHandle {
+  raw : UInt64
+  mut closed : Bool
+}
+
+///|
+fn mock_raw_open(
+  path : Bytes,
+  flags : UInt32,
+  buf : Bytes,
+  out : Ref[UInt64],
+) -> Int32 {
+  if path.length() == 0 || flags == 0xDEADU {
+    return -22
+  }
+  out.val = path.length().to_uint64() + buf.length().to_uint64() +
+    flags.to_uint64()
+  0
+}
+
+///|
+const safe_mock_open = @ffi.wrap! {
+  target = "mock_raw_open";
+  cstr = "path";
+  out = "handle";
+  placeholder = "0UL";
+  err = "negative";
+  keep = "buf";
+  (path : String, flags : UInt32, buf : Bytes) -> UInt64
+}
+
+///|
+fn mock_raw_errno_fail(code : Int32) -> Int32 {
+  if code == 0 {
+    0
+  } else {
+    @c.set_errno(code)
+    -1
+  }
+}
+
+///|
+const safe_errno_call = @ffi.wrap! {
+  target = "mock_raw_errno_fail";
+  err = "errno";
+  (code : Int32) -> Unit
+}
+
+///|
+fn expect_ffi_error(f : () -> Unit raise @ffi.FfiError) -> @ffi.FfiError? {
+  let mut err : @ffi.FfiError? = None
+  f() catch {
+    e => err = Some(e)
+  }
+  err
+}
+
+///|
+test "ffi/c: errno roundtrip, is_null, and keep_alive barriers" {
+  @c.set_errno(0)
+  assert_eq(@c.read_errno(), 0)
+  @c.set_errno(22)
+  assert_eq(@c.read_errno(), 22)
+  @c.set_errno(0)
+
+  assert_true(@c.is_null(0UL))
+  assert_eq(@c.is_null(1UL), false)
+
+  let b = b"payload"
+  @c.keep_alive_bytes(b)
+  let fb = FixedArray::make(4, b'\x7F')
+  @c.keep_alive_fixed_bytes(fb)
+  @c.keep_alive_string("alive")
+  @c.keep_alive(b)
+}
+
+///|
+test "ffi/c: with_cstr_ptr, cstr_to_bytes, cstr_to_string, and cstr_to_string_lossy" {
+  assert_eq(@c.cstr_to_bytes(0UL), None)
+  assert_eq(@c.cstr_to_string(0UL), None)
+  assert_eq(@c.cstr_to_string_lossy(0UL), None)
+
+  let cs = @ffi.CString::from_string("hello, 世界")
+  let round = @c.with_cstr_ptr(
+    cs,
+    fn(ptr) raise {
+      assert_eq(@c.is_null(ptr), false)
+      assert_true(@c.cstr_to_bytes(ptr) is Some(_))
+      assert_eq(@c.cstr_to_bytes(ptr, max_len=5), Some(b"hello"))
+      assert_eq(@c.cstr_to_bytes(ptr, max_len=0), Some(b""))
+      @c.cstr_to_string_lossy(ptr)
+    },
+  )
+  assert_eq(round, Some("hello, 世界"))
+
+  let valid_str = @c.with_cstr_ptr(cs, fn(ptr) raise { @c.cstr_to_string(ptr) })
+  assert_eq(valid_str, Some("hello, 世界"))
+
+  let bad_utf8 = @ffi.CString::from_bytes(b"\xFF\xFEabc")
+  assert_eq(
+    expect_ffi_error(
+      fn() raise @ffi.FfiError {
+        @c.with_cstr_ptr(
+          bad_utf8,
+          fn(ptr) raise @ffi.FfiError { ignore(@c.cstr_to_string(ptr)) },
+        )
+      },
+    ),
+    Some(@ffi.InvalidUtf8),
+  )
+  let lossy = @c.with_cstr_ptr(
+    bad_utf8,
+    fn(ptr) { @c.cstr_to_string_lossy(ptr) },
+  )
+  assert_true(lossy is Some(s) && s.has_suffix("abc"))
+
+  let empty = @ffi.CString::from_string("")
+  let empty_back = @c.with_cstr_ptr(empty, fn(ptr) { @c.cstr_to_bytes(ptr) })
+  assert_eq(empty_back, Some(b""))
+}
+
+///|
+test "ffi/c: #@ffi.handle and @ffi.wrap! macros end-to-end" {
+  close_log.val = []
+  let mock_open = fn(raw : UInt64) -> MockNativeHandle raise @ffi.FfiError {
+    if @c.is_null(raw) {
+      raise @ffi.NullPointer("mock handle")
+    }
+    { raw, closed: false, }
+  }
+  let res = with_mock_native_handle(
+    fn() raise @ffi.FfiError { mock_open(0x1234UL) },
+    fn(h) raise @ffi.FfiError {
+      let raw = h.require_open()
+      raw + 1UL
+    },
+  )
+  assert_eq(res, 0x1235UL)
+  assert_eq(close_log.val, [0x1234UL])
+
+  // Idempotent double close + ClosedHandle guard
+  let h2 : MockNativeHandle = { raw: 0x5678UL, closed: false, }
+  h2.close()
+  h2.close()
+  assert_true(h2.is_closed())
+  assert_eq(close_log.val, [0x1234UL, 0x5678UL])
+  assert_true(
+    expect_ffi_error(
+      fn() raise @ffi.FfiError { ignore(h2.require_open()) },
+    ) is Some(@ffi.ClosedHandle(_)),
+  )
+
+  // @ffi.wrap! success + error + interior NUL rejection
+  let handle = safe_mock_open("/tmp/test", 1U, b"abcd")
+  assert_eq(handle, 10UL + 4UL + 1UL)
+  assert_eq(
+    expect_ffi_error(
+      fn() raise @ffi.FfiError {
+        ignore(safe_mock_open("/tmp/test", 0xDEADU, b""))
+      },
+    ),
+    Some(@ffi.OsError(-22)),
+  )
+  assert_eq(
+    expect_ffi_error(
+      fn() raise @ffi.FfiError {
+        ignore(safe_mock_open("bad\u{0}path", 1U, b""))
+      },
+    ),
+    Some(@ffi.InteriorNul(3)),
+  )
+
+  // @ffi.wrap! err="errno"
+  safe_errno_call(0)
+  assert_eq(
+    expect_ffi_error(fn() raise @ffi.FfiError { safe_errno_call(13) }),
+    Some(@ffi.OsError(13)),
+  )
+}

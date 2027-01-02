@@ -1,0 +1,118 @@
+///|
+#derive(Eq, Debug)
+priv struct StaticPollEvent {
+  tag : Byte
+  fd : Int32
+  flags : UInt16
+  userdata : UInt64
+  active : Bool
+}
+
+///|
+fn wb_raw_c_open(path : Bytes, read_only : Int32, mode : UInt32) -> Int32 {
+  if path.length() <= 1 || mode == 0U {
+    return -22
+  }
+  path.length() - 1 + read_only * 100 + mode.reinterpret_as_int()
+}
+
+///|
+fn wb_raw_c_open_out(path : Bytes, create : Int32, out : Ref[UInt64]) -> Int32 {
+  if create == 0 {
+    @ffi_c.set_errno(13)
+    return -1
+  }
+  out.val = (path.length() - 1).to_uint64() + 1000UL
+  0
+}
+
+///|
+fn wb_raw_scalar_add(a : Int32, flag : Int32, b : UInt32) -> Int32 {
+  a + flag * 10 + b.reinterpret_as_int()
+}
+
+///|
+test "ffi/c/row: layout Match Types, check_layout, codecs, and field reads" {
+  // tag(0,1) fd(4,4) flags(8,2) userdata(16,8) active(24,1) => size=32, align=8
+  assert_eq(size[StaticPollEvent](), 32)
+  assert_eq(align[StaticPollEvent](), 8)
+  assert_eq(struct_field_offset[StaticPollEvent, "tag"](), 0)
+  assert_eq(struct_field_offset[StaticPollEvent, "fd"](), 4)
+  assert_eq(struct_field_offset[StaticPollEvent, "flags"](), 8)
+  assert_eq(struct_field_offset[StaticPollEvent, "userdata"](), 16)
+  assert_eq(struct_field_offset[StaticPollEvent, "active"](), 24)
+  assert_eq(
+    field_offset[#(kind : Byte, id : UInt32, stamp : UInt64), "stamp"](),
+    8,
+  )
+  check_layout[StaticPollEvent, 32, 8]()
+
+  let ev : StaticPollEvent = {
+    tag: b'\x7F',
+    fd: 42,
+    flags: 0x0005,
+    userdata: 0xDEAD_BEEF_CAFE_BABEUL,
+    active: true,
+  }
+  let encoded = encode_struct(ev)
+  assert_eq(encoded.length(), 32)
+  assert_eq(decode_struct[StaticPollEvent](encoded), ev)
+
+  let ud : UInt64 = read_struct_field[StaticPollEvent, "userdata"](encoded)
+  assert_eq(ud, 0xDEAD_BEEF_CAFE_BABEUL)
+  let fd : Int32 = read_struct_field[StaticPollEvent, "fd"](encoded)
+  assert_eq(fd, 42)
+  let active : Bool = read_struct_field[StaticPollEvent, "active"](encoded)
+  assert_true(active)
+}
+
+///|
+test "ffi/c/row: CArg marshaling and typed foreign calls" {
+  // Scalar-only call lowers with zero CallArena allocation
+  let sum = call(wb_raw_scalar_add, (5, true, 3U))
+  assert_eq(sum, 18)
+
+  let direct = call(wb_raw_c_open, ("/etc/hosts", true, 5U))
+  assert_eq(direct, 10 + 100 + 5)
+
+  let got_nul = try {
+    ignore(call(wb_raw_c_open, ("bad\u{0}path", false, 1U)))
+    false
+  } catch {
+    @ffi.InteriorNul(3) => true
+    _ => false
+  }
+  assert_true(got_nul)
+
+  given _neg_rule : StatusRule = .Negative
+  let ok_fd = call_status(wb_raw_c_open, ("/tmp/ok", false, 3U))
+  assert_eq(ok_fd, 7 + 3)
+
+  let neg_code = try {
+    ignore(call_status(wb_raw_c_open, ("/tmp/ok", false, 0U)))
+    0
+  } catch {
+    @ffi.OsError(c) => c
+    _ => 0
+  }
+  assert_eq(neg_code, -22)
+
+  let handle = call_out(
+    wb_raw_c_open_out,
+    ("/var/db", true),
+    0UL,
+    using rule = .Errno,
+  )
+  assert_eq(handle, 1007UL)
+
+  let errno_code = try {
+    ignore(
+      call_out(wb_raw_c_open_out, ("/var/db", false), 0UL, using rule = .Errno),
+    )
+    0
+  } catch {
+    @ffi.OsError(c) => c
+    _ => 0
+  }
+  assert_eq(errno_code, 13)
+}

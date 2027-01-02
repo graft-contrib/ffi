@@ -1,0 +1,8 @@
+import {
+  "graft-contrib/ffi",
+  "graft-contrib/ffi/js" @ffi_js,
+}
+
+pkgtype(kind: "library")
+
+supported_targets = "js"

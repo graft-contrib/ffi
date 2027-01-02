@@ -1,0 +1,270 @@
+///|
+/// Structural Wasm packed binary layout Match Types and static-offset codecs
+/// over `NamedTuple` rows and `pub(all) struct`s.
+
+///|
+/// Compile-time packed byte size of a Wasm-safe scalar or fixed-bytes value.
+pub type WasmScalarSize[V] = match V {
+  Byte => 1
+  Bool => 1
+  Int16 => 2
+  UInt16 => 2
+  Int32 => 4
+  UInt32 => 4
+  Char => 4
+  Float => 4
+  Int64 => 8
+  UInt64 => 8
+  Double => 8
+  @repr.Bytes4 => 4
+  @repr.Bytes8 => 8
+  @repr.Bytes16 => 16
+  @repr.Bytes32 => 32
+  @repr.Bytes64 => 64
+  @repr.Le[T] => WasmScalarSize[T]
+  @repr.Be[T] => WasmScalarSize[T]
+  @repr.Transparent[T] => WasmScalarSize[T]
+  Other => CompileError["unsupported non-packed Wasm field type: ", Other]
+}
+
+///|
+#doc(hidden)
+pub type WasmRowSizeAcc[Cur : NamedTuple, const Off : Int] = match Cur {
+  #() => Off
+  #(K : V, ..Rest) => WasmRowSizeAcc[Rest, Off + WasmScalarSize[V]]
+}
+
+///|
+#doc(hidden)
+pub type WasmTupleSizeAcc[Cur : Tuple, const Off : Int] = match Cur {
+  () => Off
+  (H, ..Tail) => WasmTupleSizeAcc[Tail, Off + WasmScalarSize[H]]
+}
+
+///|
+/// Compile-time packed byte size of a `NamedTuple`, `Tuple`, or `pub(all) struct`.
+pub type WasmPackedSize[T] = match T {
+  R : NamedTuple => WasmRowSizeAcc[R, 0]
+  P : Tuple => WasmTupleSizeAcc[P, 0]
+  S => match FromStruct[S] {
+    R : NamedTuple => WasmRowSizeAcc[R, 0]
+    P : Tuple => WasmTupleSizeAcc[P, 0]
+    _ => CompileError["WasmPackedSize requires a NamedTuple, Tuple, or accessible struct, got ", S]
+  }
+}
+
+///|
+#doc(hidden)
+pub type WasmOffsetAcc[OrigR : NamedTuple, CurR : NamedTuple, K : Label, const Off : Int] = match CurR {
+  #() => CompileError["Wasm field ", K, " not found in ", OrigR]
+  #(K2 : V, ..Rest) => match LabelEq[K, K2] {
+    true => Off
+    false => WasmOffsetAcc[OrigR, Rest, K, Off + WasmScalarSize[V]]
+  }
+}
+
+///|
+/// Compile-time packed byte offset of field `K` in `NamedTuple` row `R`.
+pub type WasmFieldOffset[R : NamedTuple, K : Label] = WasmOffsetAcc[R, R, K, 0]
+
+///|
+/// Compile-time packed byte offset of field `K` in `pub(all) struct` `T`.
+pub type WasmStructFieldOffset[T, K : Label] = match FromStruct[T] {
+  R : NamedTuple => WasmFieldOffset[R, K]
+  _ => CompileError["WasmStructFieldOffset requires an accessible record struct, got ", T]
+}
+
+///|
+/// Compile-time Wasm packed size check, failing compilation on mismatch.
+pub type CheckWasmSize[T, const Expected : Int] = match WasmPackedSize[T] == Expected {
+  true => Expected
+  false => CompileError["Wasm packed size mismatch for ", T, ": expected ", Expected, ", actual ", WasmPackedSize[T]]
+}
+
+///|
+/// Returns the compile-time packed Wasm byte size of `T`.
+#graft.monomorph
+pub fn[T] size() -> Int32 {
+  @tuple.const_int[WasmPackedSize[T]]()
+}
+
+///|
+/// Returns the compile-time packed Wasm byte offset of field `K` in row `R`.
+#graft.monomorph
+pub fn[R : NamedTuple, K : Label] field_offset() -> Int32 {
+  @tuple.const_int[WasmFieldOffset[R, K]]()
+}
+
+///|
+/// Returns the compile-time packed Wasm byte offset of field `K` in record
+/// struct `T`.
+#graft.monomorph
+pub fn[T, K : Label] struct_field_offset() -> Int32 {
+  @tuple.const_int[WasmStructFieldOffset[T, K]]()
+}
+
+///|
+/// Asserts at compile time that `T` has packed Wasm byte size `Expected`.
+#graft.monomorph
+pub fn[T, const Expected : Int] check_size() -> Unit {
+  ignore(@tuple.const_int[CheckWasmSize[T, Expected]]())
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[R : NamedTuple, const Off : Int] write_row_at(
+  ws : @repr.WriteSlice,
+  row : R,
+) -> Unit raise @repr.ReprError where All[R, @repr.Fixed] {
+  #inline match R {
+    #() => ()
+    #(K : V, ..Rest) => {
+      let (v, rest) = @tuple.split_head(row)
+      ws.fixed(@tuple.const_int[Off](), v)
+      write_row_at[Rest, Off + WasmScalarSize[V]](ws, rest)
+    }
+  }
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[R : NamedTuple, const Off : Int] read_row_at(
+  rs : @repr.ReadSlice,
+) -> R raise @repr.ReprError where All[R, @repr.Fixed] {
+  #inline match R {
+    #() => #()
+    #(K : V, ..Rest) => {
+      let v : V = rs.fixed(@tuple.const_int[Off]())
+      let rest : Rest = read_row_at[Rest, Off + WasmScalarSize[V]](rs)
+      @tuple.cons_named[K](v, rest)
+    }
+  }
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[P : Tuple, const Off : Int] write_tuple_at(
+  ws : @repr.WriteSlice,
+  tup : P,
+) -> Unit raise @repr.ReprError where All[P, @repr.Fixed] {
+  #inline match P {
+    () => ()
+    (H, ..Tail) => {
+      let (h, tail) = @tuple.split_head(tup)
+      ws.fixed(@tuple.const_int[Off](), h)
+      write_tuple_at[Tail, Off + WasmScalarSize[H]](ws, tail)
+    }
+  }
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[P : Tuple, const Off : Int] read_tuple_at(
+  rs : @repr.ReadSlice,
+) -> P raise @repr.ReprError where All[P, @repr.Fixed] {
+  #inline match P {
+    () => ()
+    (H, ..Tail) => {
+      let h : H = rs.fixed(@tuple.const_int[Off]())
+      let tail : Tail = read_tuple_at[Tail, Off + WasmScalarSize[H]](rs)
+      @tuple.cons_head(h, tail)
+    }
+  }
+}
+
+///|
+/// Packs a `NamedTuple` row into compact little-endian Wasm bytes.
+#graft.monomorph
+pub fn[R : NamedTuple] pack_row(r : R) -> Bytes where All[R, @repr.Fixed] {
+  #inline match R {
+    #() => {
+      ignore(r)
+      b""
+    }
+    _ => {
+      let buf = FixedArray::make(@tuple.const_int[WasmPackedSize[R]](), b'\x00')
+      let ws = @repr.WriteSlice::from_array(buf)
+      try {
+        write_row_at[R, 0](ws, r)
+      } catch {
+        _ => abort("pack_row: pre-sized buffer write failed")
+      }
+      buf.unsafe_reinterpret_as_bytes()
+    }
+  }
+}
+
+///|
+/// Unpacks a `NamedTuple` row from packed Wasm bytes.
+#graft.monomorph
+pub fn[R : NamedTuple] unpack_row(
+  b : Bytes,
+) -> R raise @repr.ReprError where All[R, @repr.Fixed] {
+  let expected = @tuple.const_int[WasmPackedSize[R]]()
+  if b.length() != expected {
+    raise @repr.LengthMismatch(expected~, actual=b.length())
+  }
+  #inline match R {
+    #() => #()
+    _ => read_row_at[R, 0](@repr.ReadSlice::from_bytes(b))
+  }
+}
+
+///|
+/// Packs a record or tuple `pub(all) struct` into compact little-endian Wasm bytes.
+#graft.monomorph
+pub fn[T] pack_struct(s : T) -> Bytes where All[FromStruct[T], @repr.Fixed] {
+  #inline match FromStruct[T] {
+    R : NamedTuple => pack_row[R](@tuple.from_struct(s))
+    () => {
+      ignore(s)
+      b""
+    }
+    P : Tuple => {
+      let buf = FixedArray::make(@tuple.const_int[WasmPackedSize[P]](), b'\x00')
+      let ws = @repr.WriteSlice::from_array(buf)
+      try {
+        write_tuple_at[P, 0](ws, @tuple.from_struct(s))
+      } catch {
+        _ => abort("pack_struct: pre-sized buffer write failed")
+      }
+      buf.unsafe_reinterpret_as_bytes()
+    }
+    _ =>
+      @graft.compile_error!(
+        "pack_struct requires an accessible struct whose FromStruct[T] is a NamedTuple or Tuple",
+      )
+  }
+}
+
+///|
+/// Unpacks a record or tuple `pub(all) struct` from packed Wasm bytes.
+#graft.monomorph
+pub fn[T] unpack_struct(
+  b : Bytes,
+) -> T raise @repr.ReprError where All[FromStruct[T], @repr.Fixed] {
+  #inline match FromStruct[T] {
+    R : NamedTuple => @tuple.to_struct[T](unpack_row[R](b))
+    () => {
+      if b.length() != 0 {
+        raise @repr.LengthMismatch(expected=0, actual=b.length())
+      }
+      @tuple.to_struct[T](())
+    }
+    P : Tuple => {
+      let expected = @tuple.const_int[WasmPackedSize[P]]()
+      if b.length() != expected {
+        raise @repr.LengthMismatch(expected~, actual=b.length())
+      }
+      @tuple.to_struct[T](read_tuple_at[P, 0](@repr.ReadSlice::from_bytes(b)))
+    }
+    _ =>
+      @graft.compile_error!(
+        "unpack_struct requires an accessible struct whose FromStruct[T] is a NamedTuple or Tuple",
+      )
+  }
+}

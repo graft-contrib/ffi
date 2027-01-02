@@ -1,0 +1,95 @@
+///|
+const WasmFrameFlags = @ffi.bitflags! {
+  repr = u32;
+  COMPRESSED = 0x01;
+  FIN = 0x02;
+}
+
+///|
+fn expect_ffi_error(f : () -> Unit raise @ffi.FfiError) -> @ffi.FfiError? {
+  let mut err : @ffi.FfiError? = None
+  f() catch {
+    e => err = Some(e)
+  }
+  err
+}
+
+///|
+test "ffi/wasm: HostRef null, bitflags, and roundtrip" {
+  let null_ref = @wasm.HostRef::null()
+  assert_true(null_ref.is_null())
+  assert_eq(null_ref.raw(), 0)
+
+  let valid = @wasm.HostRef::from_raw(42)
+  assert_eq(valid.is_null(), false)
+  assert_eq(valid.raw(), 42)
+
+  let fl = WasmFrameFlags::compressed().union(WasmFrameFlags::fin())
+  assert_eq(fl.raw(), 0x03U)
+  assert_true(fl.is_fin())
+}
+
+///|
+test "ffi/wasm: WasmBuf fixed, bytes, UTF-8 framing, and bounds checks" {
+  let buf = @wasm.WasmBuf::new()
+  buf.write_u32(0xDEAD_BEEFU)
+  buf.write_i32(-12345)
+  buf.write_u64(0x0102_0304_0506_0708UL)
+  buf.write_f64(3.1415926535)
+  buf.write_fixed(@repr.Bytes4::from_bytes(b"\xCA\xFE\xBA\xBE"))
+  buf.write_bytes(b"\x01\x02\x03")
+  buf.write_string("hello, 世界")
+
+  let frame = @wasm.encode_frame(buf.to_bytes())
+  let unwrapped = @wasm.decode_frame(frame)
+  let r = @wasm.WasmBuf::from_bytes(unwrapped)
+  assert_eq(r.read_u32(), 0xDEAD_BEEFU)
+  assert_eq(r.read_i32(), -12345)
+  assert_eq(r.read_u64(), 0x0102_0304_0506_0708UL)
+  assert_eq(r.read_f64(), 3.1415926535)
+  let magic : @repr.Bytes4 = r.read_fixed()
+  assert_eq(magic, @repr.Bytes4::from_bytes(b"\xCA\xFE\xBA\xBE"))
+  assert_eq(r.read_bytes(), b"\x01\x02\x03")
+  assert_eq(r.read_string(), "hello, 世界")
+  assert_eq(r.remaining(), 0)
+
+  assert_true(
+    expect_ffi_error(
+      fn() raise @ffi.FfiError {
+        ignore(@wasm.decode_frame(b"\x10\x00\x00\x00abc"))
+      },
+    ) is Some(@ffi.OutOfBounds(..)),
+  )
+  assert_true(
+    expect_ffi_error(
+      fn() raise @ffi.FfiError {
+        ignore(@wasm.decode_frame(b"\x02\x00\x00\x00abEXTRA"))
+      },
+    ) is Some(@ffi.OutOfBounds(..)),
+  )
+
+  let bad_buf = @wasm.WasmBuf::new()
+  bad_buf.write_bytes(b"\xFF\xFEok")
+  let bad_r = @wasm.WasmBuf::from_bytes(bad_buf.to_bytes())
+  assert_eq(
+    expect_ffi_error(fn() raise @ffi.FfiError { ignore(bad_r.read_string()) }),
+    Some(@ffi.InvalidUtf8),
+  )
+  bad_r.reset_pos()
+  assert_true(bad_r.read_string_lossy().has_suffix("ok"))
+
+  let bad_bool_r = @wasm.WasmBuf::from_bytes(b"\x02")
+  assert_true(
+    expect_ffi_error(
+      fn() raise @ffi.FfiError { ignore((bad_bool_r.read_fixed() : Bool)) },
+    ) is Some(@ffi.InvalidData(_)),
+  )
+
+  let lone_hi = String::from_array([Int::unsafe_to_char(0xD800)])
+  assert_eq(
+    expect_ffi_error(
+      fn() raise @ffi.FfiError { @wasm.WasmBuf::new().write_string(lone_hi) },
+    ),
+    Some(@ffi.InvalidUtf8),
+  )
+}

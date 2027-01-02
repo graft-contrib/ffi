@@ -1,0 +1,11 @@
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/env",
+  "graft-contrib/cli",
+  "graft-contrib/cli/ansi",
+  "graft-contrib/briar",
+}
+
+pkgtype(kind: "executable")
+
+supported_targets = "native"

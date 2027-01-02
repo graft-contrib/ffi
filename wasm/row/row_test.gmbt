@@ -1,0 +1,71 @@
+///|
+#derive(Eq, Debug)
+pub(all) struct WasmDrawCmd {
+  op : Byte
+  x : Float
+  y : Float
+  color : UInt32
+  visible : Bool
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct WasmTupleCmd(Byte, UInt32, UInt64)
+
+///|
+test "ffi/wasm/row: packed row and struct roundtrip" {
+  // Empty row edge case
+  assert_eq(@row.size[#()](), 0)
+  assert_eq(@row.pack_row(#()), b"")
+  ignore(@row.unpack_row[#()](b""))
+
+  let row : #(tag : Byte, seq : UInt32, ts : UInt64) = #(
+    tag = b'\x09',
+    seq = 0x1122_3344U,
+    ts = 0x0102_0304_0506_0708UL,
+  )
+  // Packed: 1 + 4 + 8 = 13 bytes
+  assert_eq(@row.size[#(tag : Byte, seq : UInt32, ts : UInt64)](), 13)
+  assert_eq(
+    @row.field_offset[#(tag : Byte, seq : UInt32, ts : UInt64), "ts"](),
+    5,
+  )
+  let raw = @row.pack_row(row)
+  assert_eq(raw.length(), 13)
+  let back = @row.unpack_row[#(tag : Byte, seq : UInt32, ts : UInt64)](raw)
+  assert_eq(back.tag, b'\x09')
+  assert_eq(back.seq, 0x1122_3344U)
+  assert_eq(back.ts, 0x0102_0304_0506_0708UL)
+
+  // Record struct: 1 + 4 + 4 + 4 + 1 = 14 bytes
+  assert_eq(@row.size[WasmDrawCmd](), 14)
+  assert_eq(@row.struct_field_offset[WasmDrawCmd, "color"](), 9)
+  @row.check_size[WasmDrawCmd, 14]()
+  let cmd : WasmDrawCmd = {
+    op: b'\x03',
+    x: 12.5,
+    y: -4.25,
+    color: 0xFF33_6699U,
+    visible: true,
+  }
+  let packed = @row.pack_struct(cmd)
+  assert_eq(packed.length(), 14)
+  let decoded : WasmDrawCmd = @row.unpack_struct(packed)
+  assert_eq(decoded, cmd)
+
+  // Tuple struct: 1 + 4 + 8 = 13 bytes
+  assert_eq(@row.size[WasmTupleCmd](), 13)
+  let tcmd = WasmTupleCmd(b'\x07', 0xDEAD_BEEFU, 0x1122_3344_5566_7788UL)
+  let tpacked = @row.pack_struct(tcmd)
+  assert_eq(tpacked.length(), 13)
+  assert_eq(@row.unpack_struct[WasmTupleCmd](tpacked), tcmd)
+
+  let bad = try {
+    ignore(@row.unpack_struct[WasmDrawCmd](b"\x01\x02"))
+    false
+  } catch {
+    @repr.LengthMismatch(expected=14, actual=2) => true
+    _ => false
+  }
+  assert_true(bad)
+}

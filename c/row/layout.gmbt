@@ -1,0 +1,495 @@
+///|
+/// Compile-time C11 byte size of a scalar or fixed-bytes type.
+///
+/// Rejects GC-managed MoonBit types (`Ref`, `String`, `Bytes`, `Array`,
+/// `FixedArray`, `Option`) at compile time.
+pub type CScalarSize[V] = match V {
+  Byte => 1
+  Bool => 1
+  Int16 => 2
+  UInt16 => 2
+  Int32 => 4
+  UInt32 => 4
+  Char => 4
+  Float => 4
+  Int64 => 8
+  UInt64 => 8
+  Double => 8
+  @repr.Bytes4 => 4
+  @repr.Bytes8 => 8
+  @repr.Bytes16 => 16
+  @repr.Bytes32 => 32
+  @repr.Bytes64 => 64
+  @repr.Le[T] => CScalarSize[T]
+  @repr.Be[T] => CScalarSize[T]
+  @repr.Transparent[T] => CScalarSize[T]
+  Ref[T] => CompileError["C-ABI rejects GC-managed Ref[", T, "] in struct layout (pass out-param separately)"]
+  String => CompileError["C-ABI rejects UTF-16 MoonBit String in struct layout (use CString or @repr.BytesN)"]
+  Bytes => CompileError["C-ABI rejects unsized GC Bytes in struct layout (use @repr.Bytes4..64 or ptr+len)"]
+  Array[T] => CompileError["C-ABI rejects growable GC Array[", T, "] in struct layout"]
+  FixedArray[T] => CompileError["C-ABI rejects heap FixedArray[", T, "] in struct layout"]
+  Option[T] => CompileError["C-ABI rejects MoonBit Option[", T, "] in struct layout (use explicit tag/sentinel)"]
+  Other => CompileError["unsupported non-C-ABI type in C struct layout: ", Other]
+}
+
+///|
+/// Compile-time C11 natural alignment of a scalar or fixed-bytes type.
+pub type CScalarAlign[V] = match V {
+  Byte => 1
+  Bool => 1
+  Int16 => 2
+  UInt16 => 2
+  Int32 => 4
+  UInt32 => 4
+  Char => 4
+  Float => 4
+  Int64 => 8
+  UInt64 => 8
+  Double => 8
+  @repr.Bytes4 => 1
+  @repr.Bytes8 => 1
+  @repr.Bytes16 => 1
+  @repr.Bytes32 => 1
+  @repr.Bytes64 => 1
+  @repr.Le[T] => CScalarAlign[T]
+  @repr.Be[T] => CScalarAlign[T]
+  @repr.Transparent[T] => CScalarAlign[T]
+  Ref[T] => CompileError["C-ABI rejects GC-managed Ref[", T, "] in struct layout"]
+  String => CompileError["C-ABI rejects UTF-16 MoonBit String in struct layout"]
+  Bytes => CompileError["C-ABI rejects unsized GC Bytes in struct layout"]
+  Array[T] => CompileError["C-ABI rejects growable GC Array[", T, "] in struct layout"]
+  FixedArray[T] => CompileError["C-ABI rejects heap FixedArray[", T, "] in struct layout"]
+  Option[T] => CompileError["C-ABI rejects MoonBit Option[", T, "] in struct layout"]
+  Other => CompileError["unsupported non-C-ABI type in C struct layout: ", Other]
+}
+
+///|
+/// Compile-time power-of-two predicate for C11 alignments (1..4096).
+pub type CIsPow2[const A : Int] = match A {
+  1 => true
+  2 => true
+  4 => true
+  8 => true
+  16 => true
+  32 => true
+  64 => true
+  128 => true
+  256 => true
+  512 => true
+  1024 => true
+  2048 => true
+  4096 => true
+  _ => false
+}
+
+///|
+/// Rounds `Off` up to the next multiple of `Align` at compile time.
+pub type CAlignUp[const Off : Int, const Align : Int] = match CIsPow2[Align] {
+  false => CompileError["CAlignUp requires a positive power-of-two alignment (1..4096), got ", Align]
+  true => match Align {
+    1 => Off
+    _ => (Off + Align - 1) / Align * Align
+  }
+}
+
+///|
+/// Compile-time maximum of two integer constants.
+pub type CMax[const A : Int, const B : Int] = match A {
+  X => match B {
+    Y => match X >= Y {
+      true => X
+      false => Y
+    }
+  }
+}
+
+///|
+#doc(hidden)
+pub type CAlignRow[R : NamedTuple] = match R {
+  #() => 1
+  #(K : V, ..Rest) => CMax[CScalarAlign[V], CAlignRow[Rest]]
+}
+
+///|
+#doc(hidden)
+pub type CAlignTuple[P : Tuple] = match P {
+  () => 1
+  (H, ..Tail) => CMax[CScalarAlign[H], CAlignTuple[Tail]]
+}
+
+///|
+/// Compile-time C11 natural alignment of a `NamedTuple`, `Tuple`, or
+/// `pub(all) struct`.
+pub type CStructAlign[T] = match T {
+  R : NamedTuple => CAlignRow[R]
+  P : Tuple => CAlignTuple[P]
+  S => match FromStruct[S] {
+    R : NamedTuple => CAlignRow[R]
+    P : Tuple => CAlignTuple[P]
+    _ => CompileError["CStructAlign requires a NamedTuple, Tuple, or accessible struct, got ", S]
+  }
+}
+
+///|
+#doc(hidden)
+pub type CSizeRowAcc[Cur : NamedTuple, const Off : Int, const MaxA : Int] = match Cur {
+  #() => CAlignUp[Off, MaxA]
+  #(K : V, ..Rest) => match CAlignUp[Off, CScalarAlign[V]] + CScalarSize[V] {
+    NextOff => match CMax[MaxA, CScalarAlign[V]] {
+      NextMaxA => CSizeRowAcc[Rest, NextOff, NextMaxA]
+    }
+  }
+}
+
+///|
+#doc(hidden)
+pub type CSizeTupleAcc[Cur : Tuple, const Off : Int, const MaxA : Int] = match Cur {
+  () => CAlignUp[Off, MaxA]
+  (H, ..Tail) => match CAlignUp[Off, CScalarAlign[H]] + CScalarSize[H] {
+    NextOff => match CMax[MaxA, CScalarAlign[H]] {
+      NextMaxA => CSizeTupleAcc[Tail, NextOff, NextMaxA]
+    }
+  }
+}
+
+///|
+/// Compile-time C11 total byte size (including interior and tail padding) of a
+/// `NamedTuple`, `Tuple`, or `pub(all) struct`.
+pub type CStructSize[T] = match T {
+  R : NamedTuple => CSizeRowAcc[R, 0, 1]
+  P : Tuple => CSizeTupleAcc[P, 0, 1]
+  S => match FromStruct[S] {
+    R : NamedTuple => CSizeRowAcc[R, 0, 1]
+    P : Tuple => CSizeTupleAcc[P, 0, 1]
+    _ => CompileError["CStructSize requires a NamedTuple, Tuple, or accessible struct, got ", S]
+  }
+}
+
+///|
+#doc(hidden)
+pub type CFieldOffsetAcc[OrigR : NamedTuple, CurR : NamedTuple, K : Label, const Off : Int] = match CurR {
+  #() => CompileError["C11 field ", K, " not found in ", OrigR]
+  #(K2 : V, ..Rest) => match LabelEq[K, K2] {
+    true => CAlignUp[Off, CScalarAlign[V]]
+    false => match CAlignUp[Off, CScalarAlign[V]] + CScalarSize[V] {
+      NextOff => CFieldOffsetAcc[OrigR, Rest, K, NextOff]
+    }
+  }
+}
+
+///|
+/// Compile-time C11 byte offset of field `K` in `NamedTuple` row `R`.
+pub type CFieldOffset[R : NamedTuple, K : Label] = CFieldOffsetAcc[R, R, K, 0]
+
+///|
+/// Compile-time C11 byte offset of field `K` in `pub(all) struct` `T`.
+pub type CStructFieldOffset[T, K : Label] = match FromStruct[T] {
+  R : NamedTuple => CFieldOffset[R, K]
+  _ => CompileError["CStructFieldOffset requires an accessible record struct, got ", T]
+}
+
+///|
+/// Compile-time C11 size check, failing with `CompileError` on mismatch.
+pub type CheckCSize[T, const ExpectedSize : Int] = match CStructSize[T] == ExpectedSize {
+  true => ExpectedSize
+  false => CompileError["C11 size mismatch for ", T, ": expected ", ExpectedSize, " bytes, actual ", CStructSize[T]]
+}
+
+///|
+/// Compile-time C11 alignment check, requiring `ExpectedAlign` to be a
+/// positive power of two with `ExpectedAlign >= CStructAlign[T]` and
+/// `CStructSize[T] % ExpectedAlign == 0`.
+pub type CheckCAlign[T, const ExpectedAlign : Int] = match CIsPow2[ExpectedAlign] {
+  false => CompileError["C11 alignment must be a positive power of two, got ", ExpectedAlign]
+  true => match ExpectedAlign >= CStructAlign[T] {
+    false => CompileError["C11 alignment mismatch for ", T, ": requested ", ExpectedAlign, " < natural ", CStructAlign[T]]
+    true => match CStructSize[T] % ExpectedAlign == 0 {
+      true => ExpectedAlign
+      false => CompileError["C11 size/alignment mismatch for ", T, ": size ", CStructSize[T], " is not a multiple of alignment ", ExpectedAlign]
+    }
+  }
+}
+
+///|
+#doc(hidden)
+pub fn alloc_zero_buf(size : Int32) -> FixedArray[Byte] {
+  FixedArray::make(size, b'\x00')
+}
+
+///|
+#doc(hidden)
+pub fn require_exact_len(
+  actual : Int32,
+  expected : Int32,
+) -> Unit raise @repr.ReprError {
+  if actual != expected {
+    raise @repr.LengthMismatch(expected~, actual~)
+  }
+}
+
+///|
+#doc(hidden)
+pub fn require_min_len(
+  actual : Int32,
+  need : Int32,
+) -> Unit raise @repr.ReprError {
+  if actual < need {
+    raise @repr.OutOfBounds(offset=0, need~, available=actual)
+  }
+}
+
+///|
+/// Returns the compile-time C11 byte size of `T`.
+#graft.monomorph
+pub fn[T] size() -> Int32 {
+  @tuple.const_int[CStructSize[T]]()
+}
+
+///|
+/// Returns the compile-time C11 natural alignment of `T`.
+#graft.monomorph
+pub fn[T] align() -> Int32 {
+  @tuple.const_int[CStructAlign[T]]()
+}
+
+///|
+/// Returns the compile-time C11 byte offset of field `K` in row `R`.
+#graft.monomorph
+pub fn[R : NamedTuple, K : Label] field_offset() -> Int32 {
+  @tuple.const_int[CFieldOffset[R, K]]()
+}
+
+///|
+/// Returns the compile-time C11 byte offset of field `K` in record struct `T`.
+#graft.monomorph
+pub fn[T, K : Label] struct_field_offset() -> Int32 {
+  @tuple.const_int[CStructFieldOffset[T, K]]()
+}
+
+///|
+/// Asserts at compile time that `T` has C11 size `Size` and satisfies
+/// alignment `Align`.
+#graft.monomorph
+pub fn[T, const Size : Int, const Align : Int] check_layout() -> Unit {
+  ignore(@tuple.const_int[CheckCSize[T, Size]]())
+  ignore(@tuple.const_int[CheckCAlign[T, Align]]())
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[R : NamedTuple, const Off : Int] write_row_at(
+  ws : @repr.WriteSlice,
+  row : R,
+) -> Unit raise @repr.ReprError where All[R, @repr.Fixed] {
+  #inline match R {
+    #() => ()
+    #(K : V, ..Rest) => {
+      let (v, rest) = @tuple.split_head(row)
+      let field_off = @tuple.const_int[CAlignUp[Off, CScalarAlign[V]]]()
+      ws.fixed(field_off, v)
+      write_row_at[Rest, CAlignUp[Off, CScalarAlign[V]] + CScalarSize[V]](
+        ws,
+        rest,
+      )
+    }
+  }
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[R : NamedTuple, const Off : Int] read_row_at(
+  rs : @repr.ReadSlice,
+) -> R raise @repr.ReprError where All[R, @repr.Fixed] {
+  #inline match R {
+    #() => #()
+    #(K : V, ..Rest) => {
+      let field_off = @tuple.const_int[CAlignUp[Off, CScalarAlign[V]]]()
+      let v : V = rs.fixed(field_off)
+      let rest : Rest = read_row_at[Rest, CAlignUp[Off, CScalarAlign[V]] + CScalarSize[V]](
+        rs,
+      )
+      @tuple.cons_named[K](v, rest)
+    }
+  }
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[P : Tuple, const Off : Int] write_tuple_at(
+  ws : @repr.WriteSlice,
+  tup : P,
+) -> Unit raise @repr.ReprError where All[P, @repr.Fixed] {
+  #inline match P {
+    () => ()
+    (H, ..Tail) => {
+      let (h, tail) = @tuple.split_head(tup)
+      let field_off = @tuple.const_int[CAlignUp[Off, CScalarAlign[H]]]()
+      ws.fixed(field_off, h)
+      write_tuple_at[Tail, CAlignUp[Off, CScalarAlign[H]] + CScalarSize[H]](
+        ws,
+        tail,
+      )
+    }
+  }
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[P : Tuple, const Off : Int] read_tuple_at(
+  rs : @repr.ReadSlice,
+) -> P raise @repr.ReprError where All[P, @repr.Fixed] {
+  #inline match P {
+    () => ()
+    (H, ..Tail) => {
+      let field_off = @tuple.const_int[CAlignUp[Off, CScalarAlign[H]]]()
+      let h : H = rs.fixed(field_off)
+      let tail : Tail = read_tuple_at[Tail, CAlignUp[Off, CScalarAlign[H]] + CScalarSize[H]](
+        rs,
+      )
+      @tuple.cons_head(h, tail)
+    }
+  }
+}
+
+///|
+/// Encodes a `NamedTuple` row into C11 ABI bytes with zeroed interior and
+/// trailing padding.
+#graft.monomorph
+pub fn[R : NamedTuple] encode_row(row : R) -> Bytes where All[R, @repr.Fixed] {
+  #inline match R {
+    #() => {
+      ignore(row)
+      b""
+    }
+    _ => {
+      let buf = alloc_zero_buf(@tuple.const_int[CStructSize[R]]())
+      let ws = @repr.WriteSlice::from_array(buf)
+      try {
+        write_row_at[R, 0](ws, row)
+      } catch {
+        _ => abort("encode_row: pre-sized buffer write failed")
+      }
+      buf.unsafe_reinterpret_as_bytes()
+    }
+  }
+}
+
+///|
+/// Decodes a `NamedTuple` row from C11 ABI bytes.
+#graft.monomorph
+pub fn[R : NamedTuple] decode_row(
+  bytes : Bytes,
+) -> R raise @repr.ReprError where All[R, @repr.Fixed] {
+  require_exact_len(bytes.length(), @tuple.const_int[CStructSize[R]]())
+  #inline match R {
+    #() => #()
+    _ => read_row_at[R, 0](@repr.ReadSlice::from_bytes(bytes))
+  }
+}
+
+///|
+/// Encodes a record or tuple `pub(all) struct` into C11 ABI bytes with zeroed
+/// padding.
+#graft.monomorph
+pub fn[T] encode_struct(
+  value : T,
+) -> Bytes where All[FromStruct[T], @repr.Fixed] {
+  #inline match FromStruct[T] {
+    R : NamedTuple => encode_row[R](@tuple.from_struct(value))
+    () => {
+      ignore(value)
+      b""
+    }
+    P : Tuple => {
+      let buf = alloc_zero_buf(@tuple.const_int[CStructSize[P]]())
+      let ws = @repr.WriteSlice::from_array(buf)
+      try {
+        write_tuple_at[P, 0](ws, @tuple.from_struct(value))
+      } catch {
+        _ => abort("encode_struct: pre-sized buffer write failed")
+      }
+      buf.unsafe_reinterpret_as_bytes()
+    }
+    _ =>
+      @graft.compile_error!(
+        "encode_struct requires an accessible struct whose FromStruct[T] is a NamedTuple or Tuple",
+      )
+  }
+}
+
+///|
+/// Decodes a record or tuple `pub(all) struct` from C11 ABI bytes.
+#graft.monomorph
+pub fn[T] decode_struct(
+  bytes : Bytes,
+) -> T raise @repr.ReprError where All[FromStruct[T], @repr.Fixed] {
+  #inline match FromStruct[T] {
+    R : NamedTuple => @tuple.to_struct[T](decode_row[R](bytes))
+    () => {
+      require_exact_len(bytes.length(), 0)
+      @tuple.to_struct[T](())
+    }
+    P : Tuple => {
+      require_exact_len(bytes.length(), @tuple.const_int[CStructSize[P]]())
+      @tuple.to_struct[T](
+        read_tuple_at[P, 0](@repr.ReadSlice::from_bytes(bytes)),
+      )
+    }
+    _ =>
+      @graft.compile_error!(
+        "decode_struct requires an accessible struct whose FromStruct[T] is a NamedTuple or Tuple",
+      )
+  }
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[R : NamedTuple, K : Label] read_field_at_key(
+  rs : @repr.ReadSlice,
+  off : Int32,
+) -> @tuple.FieldType[R, K] raise @repr.ReprError where All[R, @repr.Fixed] {
+  #inline match R {
+    #() => @graft.compile_error!("read_field: field not found in row")
+    #(K2 : V, ..Rest) =>
+      #inline match LabelEq[K, K2] {
+        true => {
+          let out : V = rs.fixed(off)
+          out
+        }
+        false => read_field_at_key[Rest, K](rs, off)
+      }
+  }
+}
+
+///|
+/// Decodes a single named field `K` at its compile-time C11 offset from a row
+/// buffer without decoding other fields.
+#graft.monomorph
+pub fn[R : NamedTuple, K : Label] read_field(
+  bytes : Bytes,
+) -> @tuple.FieldType[R, K] raise @repr.ReprError where All[R, @repr.Fixed] {
+  require_min_len(bytes.length(), @tuple.const_int[CStructSize[R]]())
+  let off = @tuple.const_int[CFieldOffset[R, K]]()
+  read_field_at_key[R, K](@repr.ReadSlice::from_bytes(bytes), off)
+}
+
+///|
+/// Decodes a single named field `K` at its compile-time C11 offset from a
+/// record struct buffer without decoding other fields.
+#graft.monomorph
+pub fn[T, K : Label] read_struct_field(
+  bytes : Bytes,
+) -> @tuple.FieldType[FromStruct[T], K] raise @repr.ReprError where All[FromStruct[T], @repr.Fixed] {
+  #inline match FromStruct[T] {
+    R : NamedTuple => read_field[R, K](bytes)
+    _ =>
+      @graft.compile_error!(
+        "read_struct_field requires an accessible record struct",
+      )
+  }
+}

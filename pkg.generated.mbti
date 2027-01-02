@@ -1,0 +1,40 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/ffi"
+
+import {
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn check_elem_range(Int32, Int32, Int32, Int32) -> Int32 raise FfiError
+
+pub fn check_range(Int32, Int32, Int32) -> Unit raise FfiError
+
+pub fn[H, R] with_resource(() -> H raise?, (H) -> Unit, (H) -> R raise?) -> R raise?
+
+// Errors
+#derive(Eq, @debug.Debug)
+pub(all) suberror FfiError {
+  InteriorNul(Int32)
+  OutOfBounds(offset~ : Int32, len~ : Int32, cap~ : Int32)
+  NullPointer(String)
+  OsError(Int32)
+  InvalidUtf8
+  ClosedHandle(String)
+  TypeMismatch(String)
+  InvalidData(String)
+}
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+type CString
+pub fn CString::as_bytes(Self) -> Bytes
+pub fn CString::byte_length(Self) -> Int32
+pub fn CString::from_bytes(Bytes) -> Self raise FfiError
+pub fn CString::from_string(String) -> Self raise FfiError
+pub fn CString::to_string(Self) -> String raise FfiError
+pub fn CString::to_string_lossy(Self) -> String
+
+// Type aliases
+
+// Traits

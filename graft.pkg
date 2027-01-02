@@ -1,0 +1,3 @@
+mbt_compat = "strict"
+
+export_macros = "./macros"

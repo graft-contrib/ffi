@@ -1,0 +1,125 @@
+///|
+/// Structural JS plain-object marshaling over Graft `NamedTuple` rows,
+/// `pub(all) struct`s (`FromStruct[T]`), and typed `Args : Tuple` method calls.
+
+///|
+#doc(hidden)
+pub fn require_js_object(val : @ffi_js.JsVal) -> Unit raise @ffi.FfiError {
+  if val.is_nullish() {
+    raise @ffi.NullPointer("expected JS object for row_from_js")
+  }
+  if !val.is_object() {
+    raise @ffi.TypeMismatch("expected JS object, got \{val.type_of()}")
+  }
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[R : NamedTuple] write_row_props(obj : @ffi_js.JsVal, row : R) -> Unit {
+  #inline match R {
+    #() => ()
+    #(K : V, ..Rest) => {
+      let (v, rest) = @tuple.split_head(row)
+      obj.set_prop(@tuple.label_name[K](), @ffi_js.JsCodec::to_js(v))
+      write_row_props[Rest](obj, rest)
+    }
+  }
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[R : NamedTuple] read_row_props(
+  obj : @ffi_js.JsVal,
+) -> R raise @ffi.FfiError {
+  #inline match R {
+    #() => #()
+    #(K : V, ..Rest) => {
+      let v : V = @ffi_js.JsCodec::from_js(obj.get_prop(@tuple.label_name[K]()))
+      let rest : Rest = read_row_props[Rest](obj)
+      @tuple.cons_named[K](v, rest)
+    }
+  }
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[Args : Tuple] push_args(
+  out : Array[@ffi_js.JsVal],
+  args : Args,
+) -> Unit {
+  #inline match Args {
+    () => ()
+    (H, ..Tail) => {
+      let (h, tail) = @tuple.split_head(args)
+      out.push(@ffi_js.JsCodec::to_js(h))
+      push_args[Tail](out, tail)
+    }
+  }
+}
+
+///|
+/// Converts a `NamedTuple` row into a plain JS object.
+/// Every field type must implement `@ffi_js.JsCodec`.
+#graft.monomorph
+pub fn[R : NamedTuple] row_to_js(row : R) -> @ffi_js.JsVal {
+  let obj = @ffi_js.JsVal::new_object()
+  write_row_props[R](obj, row)
+  obj
+}
+
+///|
+/// Decodes a `NamedTuple` row from a plain JS object.
+/// Every field type must implement `@ffi_js.JsCodec`.
+#graft.monomorph
+pub fn[R : NamedTuple] row_from_js(
+  val : @ffi_js.JsVal,
+) -> R raise @ffi.FfiError {
+  require_js_object(val)
+  read_row_props[R](val)
+}
+
+///|
+/// Converts a record `pub(all) struct` `T` into a plain JS object.
+/// Every field type must implement `@ffi_js.JsCodec`.
+#graft.monomorph
+pub fn[T] struct_to_js(value : T) -> @ffi_js.JsVal {
+  #inline match FromStruct[T] {
+    R : NamedTuple => row_to_js[R](@tuple.from_struct(value))
+    _ =>
+      @graft.compile_error!(
+        "struct_to_js requires a record struct whose FromStruct[T] is a NamedTuple",
+      )
+  }
+}
+
+///|
+/// Decodes a record `pub(all) struct` `T` from a plain JS object.
+/// Every field type must implement `@ffi_js.JsCodec`.
+#graft.monomorph
+pub fn[T] struct_from_js(val : @ffi_js.JsVal) -> T raise @ffi.FfiError {
+  #inline match FromStruct[T] {
+    R : NamedTuple => @tuple.to_struct[T](row_from_js[R](val))
+    _ =>
+      @graft.compile_error!(
+        "struct_from_js requires a record struct whose FromStruct[T] is a NamedTuple",
+      )
+  }
+}
+
+///|
+/// Invokes `obj[method_name](...args)` with typed `Args : Tuple` marshaling
+/// and typed `R : @ffi_js.JsCodec` return decoding.
+#graft.monomorph
+pub fn[Args : Tuple, R : @ffi_js.JsCodec] call_method(
+  obj : @ffi_js.JsVal,
+  method_name : String,
+  args : Args,
+) -> R raise @ffi.FfiError {
+  let js_args : Array[@ffi_js.JsVal] = []
+  push_args[Args](js_args, args)
+  let raw = obj.call_method(method_name, js_args)
+  @ffi_js.JsCodec::from_js(raw)
+}
